@@ -1,0 +1,10 @@
+# ByteTrack - giữ ID vật thể giữa các frame
+tracker_type: bytetrack
+track_high_thresh: 0.25   # ngưỡng ghép khung lần 1
+track_low_thresh: 0.1     # ngưỡng ghép khung lần 2 (khung độ tin cậy thấp)
+new_track_thresh: 0.25    # ngưỡng tạo ID mới
+# Số frame giữ ID khi vật thể bị che / mất nhận diện tạm thời.
+# Nhận diện ~25 frame/giây -> 90 frame ~ 3-4 giây.
+track_buffer: 90
+match_thresh: 0.8
+fuse_score: True

@@ -1,0 +1,7 @@
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_141208_395.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_141605_913.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_141538_984.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_141415_839.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_140448_426.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_141554_498.jpg
+d:/EIP/CompanyProject/AssistantProject/OpenCV/dataset/images/20261207_140357_105.jpg
