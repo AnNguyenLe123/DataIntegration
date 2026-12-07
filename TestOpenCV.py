@@ -127,6 +127,53 @@ def box_in_roi(box, roi):
     return rx1 <= cx <= rx2 and ry1 <= cy <= ry2
 
 
+def mask_outside_roi(frame, roi_px):
+    """Bản sao frame, phần ngoài ROI tô đen. roi_px None -> giữ nguyên."""
+
+    if roi_px is None:
+        return frame
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = (int(round(v)) for v in roi_px)
+    x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
+    x2, y2 = max(x1, min(w, x2)), max(y1, min(h, y2))
+    out = np.zeros_like(frame)
+    out[y1:y2, x1:x2] = frame[y1:y2, x1:x2]
+    return out
+
+
+def threshold_view(img, models, roi_px):
+    """Ảnh nhị phân (BGR) để xem threshold: trắng = điểm lọt ngưỡng.
+    models: các ColorModel đã học (dùng được) -> threshold HSV theo màu vật.
+    Chưa học màu -> Otsu trên ảnh xám (tính ngưỡng chỉ trong ROI).
+    roi_px: ROI theo toạ độ của img (hoặc None). Trả về (ảnh, mô tả)."""
+
+    h, w = img.shape[:2]
+    if roi_px is not None:
+        x1, y1, x2, y2 = (int(round(v)) for v in roi_px)
+        x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
+        x2, y2 = max(x1 + 1, min(w, x2)), max(y1 + 1, min(h, y2))
+    else:
+        x1, y1, x2, y2 = 0, 0, w, h
+
+    if models:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        m = np.zeros((h, w), np.uint8)
+        for model in models:
+            m = cv2.bitwise_or(m, model.mask(hsv))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        desc = f"HSV mau da hoc ({len(models)} nguong)"
+    else:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        t, _ = cv2.threshold(gray[y1:y2, x1:x2], 0, 255,
+                             cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY)
+        desc = f"Otsu {int(t)} (chua hoc mau)"
+
+    out_mask = np.zeros_like(m)
+    out_mask[y1:y2, x1:x2] = m[y1:y2, x1:x2]
+    return cv2.cvtColor(out_mask, cv2.COLOR_GRAY2BGR), desc
+
+
 def box_iou(a, b):
     """Tỉ lệ diện tích chồng nhau của 2 khung (0..1)."""
 
@@ -744,6 +791,9 @@ class PickTracker:
         self.objects = {}   # obj_id -> dict trạng thái
         self.events = []    # sự kiện chưa được lấy
         self.size = (1, 1)
+        # Vùng nhìn thấy (x1, y1, x2, y2) px: ROI khi che đen ngoài ROI,
+        # None = cả khung hình. Vật mất ở sát mép vùng này = ra khỏi khung.
+        self.bounds = None
         self.grippers = []  # khung tay gắp ở frame gần nhất
 
         # Threshold màu
@@ -1058,7 +1108,9 @@ class PickTracker:
                     continue
                 x1, y1, x2, y2 = o["box"]
                 mx, my = self.EDGE_MARGIN * w, self.EDGE_MARGIN * h
-                at_edge = x1 <= mx or y1 <= my or x2 >= w - mx or y2 >= h - my
+                bx1, by1, bx2, by2 = self.bounds or (0, 0, w, h)
+                at_edge = (x1 <= bx1 + mx or y1 <= by1 + my
+                           or x2 >= bx2 - mx or y2 >= by2 - my)
 
                 if at_edge and not o.get("grip"):
                     o["state"] = self.LEFT
@@ -1175,6 +1227,8 @@ class ObjectDetector:
         self.grippers = []  # khung tay gắp (nếu model có lớp tay gắp)
         self.masks = []     # vùng threshold màu (x0, y0, mask) để xem thử
         self.color_desc = {}  # obj_id -> (mô tả ngưỡng HSV, dùng được không)
+        self.color_models = []  # ColorModel dùng được (để xem ảnh threshold)
+        self.pending_bounds = None
         self.events = []    # sự kiện gắp/thả chưa được GUI lấy
 
         self.lock = threading.Lock()
@@ -1184,10 +1238,12 @@ class ObjectDetector:
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
-    def submit(self, frame):
+    def submit(self, frame, bounds=None):
+        """bounds: ROI (px) khi phần ngoài ROI bị che đen, hoặc None."""
 
         with self.lock:
             self.pending_frame = frame
+            self.pending_bounds = bounds
         self.event.set()
 
     def get_result(self):
@@ -1289,6 +1345,7 @@ class ObjectDetector:
             with self.lock:
                 frame = self.pending_frame
                 self.pending_frame = None
+                self.picks.bounds = self.pending_bounds
                 reset = self.reset_tracker
                 self.reset_tracker = False
 
@@ -1355,6 +1412,11 @@ class ObjectDetector:
                     for oid, m in self.picks.models.items()
                     if oid in self.picks.objects
                 }
+                self.color_models = [
+                    m for oid, m in self.picks.models.items()
+                    if oid in self.picks.objects and m.reliable
+                ] or [m for m in self.picks.class_models.values()
+                      if m.reliable]
                 self.events += self.picks.pop_events()
 
     def stop(self):
@@ -2303,6 +2365,15 @@ class CameraApp:
             command=self.clear_roi
         ).pack(side=tk.LEFT)
 
+        # Ngoài ROI tô đen: cả hình hiển thị lẫn ảnh đưa vào YOLO
+        self.roi_mask_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            det_bar,
+            text="Che đen ngoài ROI",
+            variable=self.roi_mask_var,
+            command=self._on_toggle_roi_mask
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
         self.detect_info_var = tk.StringVar(value="")
         tk.Label(
             det_bar,
@@ -2329,6 +2400,16 @@ class CameraApp:
             text="Hiện vùng threshold",
             variable=self.show_mask_var
         ).pack(side=tk.LEFT, padx=(12, 0))
+
+        # Xem cả khung hình sau threshold (trắng = lọt ngưỡng)
+        self.thresh_view = False
+        self.thresh_btn = tk.Button(
+            color_bar,
+            text="Xem ảnh threshold",
+            width=18,
+            command=self.toggle_threshold_view
+        )
+        self.thresh_btn.pack(side=tk.LEFT, padx=(12, 0))
 
         self.color_info_var = tk.StringVar(value="")
         tk.Label(
@@ -2628,10 +2709,17 @@ class CameraApp:
             if frame is not None:
 
                 self._choose_decode_reduce(frame)
+
+                # Che đen ngoài ROI (trừ lúc đang vẽ ROI: cần thấy cả hình)
+                bounds = None
+                if self.roi_mask_var.get() and not self.roi_drawing:
+                    h, w = frame.shape[:2]
+                    bounds = roi_to_pixels(self.roi, w, h)
+                    frame = mask_outside_roi(frame, bounds)
                 self.base_display = frame
 
                 if self.detect_var.get() and self.detector:
-                    self.detector.submit(frame)
+                    self.detector.submit(frame, bounds)
 
                 self._render()
                 self.proc_ms = (time.perf_counter() - t0) * 1000
@@ -2725,6 +2813,21 @@ class CameraApp:
                 ])
         except OSError as e:
             print("Không ghi được events.csv:", e)
+
+    def _on_toggle_roi_mask(self):
+
+        if self.detector:
+            self.detector.clear()   # khung cũ (thấy ngoài ROI) không còn đúng
+        self._render()
+
+    def toggle_threshold_view(self):
+
+        self.thresh_view = not self.thresh_view
+        self.thresh_btn.config(
+            text="Xem ảnh gốc" if self.thresh_view else "Xem ảnh threshold",
+            relief=tk.SUNKEN if self.thresh_view else tk.RAISED,
+        )
+        self._render()
 
     def _on_toggle_smooth(self):
 
@@ -2867,6 +2970,19 @@ class CameraApp:
         self.display_scale = scale
 
         roi_px = roi_to_pixels(self.roi, w, h)
+
+        # Chế độ xem ảnh sau threshold (khung, ROI vẫn vẽ đè lên)
+        if self.thresh_view:
+            models = []
+            if self.detector:
+                with self.detector.lock:
+                    models = list(self.detector.color_models)
+            roi_disp = (None if roi_px is None
+                        else tuple(v * scale for v in roi_px))
+            img, desc = threshold_view(img, models, roi_disp)
+            cv2.putText(img, "THRESHOLD: " + desc, (8, img.shape[0] - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1,
+                        cv2.LINE_AA)
 
         # Khung vật thể (kết quả nhận diện gần nhất, vẽ lên frame mới nhất)
         if self.detect_var.get() and self.detector:
