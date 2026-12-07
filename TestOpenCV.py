@@ -205,6 +205,9 @@ def skin_mask(bgr):
     return m
 
 
+THRESH_MIN_AREA = 0.0005   # ảnh threshold: bỏ mảng < 0.05% khung hình
+
+
 def threshold_view(img, models, roi_px, hide_skin=False):
     """Ảnh nhị phân (BGR) để xem threshold: trắng = điểm lọt ngưỡng.
     models: các ColorModel đã học (dùng được) -> threshold HSV theo màu vật.
@@ -221,11 +224,11 @@ def threshold_view(img, models, roi_px, hide_skin=False):
         x1, y1, x2, y2 = 0, 0, w, h
 
     if models:
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        # Lọc nhiễu hạt JPEG trước khi so ngưỡng
+        hsv = cv2.cvtColor(cv2.medianBlur(img, 5), cv2.COLOR_BGR2HSV)
         m = np.zeros((h, w), np.uint8)
         for model in models:
             m = cv2.bitwise_or(m, model.mask(hsv))
-        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         desc = f"HSV mau da hoc ({len(models)} nguong)"
     else:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -233,6 +236,15 @@ def threshold_view(img, models, roi_px, hide_skin=False):
                              cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY)
         desc = f"Otsu {int(t)} (chua hoc mau)"
+
+    # Bỏ đốm lẻ: open xoá chấm, close lấp lỗ, rồi bỏ mảng quá nhỏ
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+    small = np.where(stats[:, cv2.CC_STAT_AREA] < THRESH_MIN_AREA * h * w)[0]
+    small = small[small > 0]
+    if len(small):
+        m[np.isin(lab, small)] = 0
 
     if hide_skin:
         m[skin_mask(img) > 0] = 0
@@ -575,6 +587,11 @@ class ColorModel:
     HUE_MARGIN = 6      # nới dải Hue thêm +-6
     LOW_SAT = 45        # vật có độ bão hoà thấp (xám/trắng/đen)
     BG_MAX = 0.15       # > 15% vùng nền quanh vật lọt ngưỡng = màu giống nền
+    BG_MAX_FRAME = 0.10  # > 10% phần còn lại của khung hình lọt ngưỡng = vô dụng
+    COLOR_FRAC = 0.25   # >= 25% điểm ảnh có màu (S cao) -> học theo các màu
+    PEAK_MIN = 0.08     # cụm Hue chiếm >= 8% điểm có màu mới lấy
+    MAX_PEAKS = 4       # tối đa 4 cụm màu (vật nhiều sọc màu)
+    PEAK_WIDTH = 30     # 1 cụm Hue rộng tối đa 30 (thang 0..179)
     MIN_PART = 0.08     # tìm thấy >= 8% diện tích vật mới tính (vật bị che)
     MAX_PART = 4.0      # mảng màu > 4 lần vật = nền, bỏ
 
@@ -596,6 +613,43 @@ class ColorModel:
         return m
 
     @classmethod
+    def _hue_peaks(cls, hues):
+        """Các dải Hue hẹp quanh những màu chính. Trả về list (lo, hi);
+        dải vắt qua 0 được tách làm 2."""
+
+        hist = np.bincount(hues.astype(int) % 180, minlength=180).astype(float)
+        # Làm mịn vòng tròn (Hue 179 sát 0)
+        hist = np.convolve(np.r_[hist[-3:], hist, hist[:3]],
+                           np.ones(7) / 7, mode="valid")
+        total = hist.sum()
+        ranges = []
+        for _ in range(cls.MAX_PEAKS):
+            peak = int(hist.argmax())
+            if hist[peak] <= 0:
+                break
+            lo = hi = peak
+            # Nở sang 2 bên khi còn >= 15% đỉnh
+            while (hi - lo < cls.PEAK_WIDTH
+                   and hist[(lo - 1) % 180] >= 0.15 * hist[peak]):
+                lo -= 1
+            while (hi - lo < cls.PEAK_WIDTH
+                   and hist[(hi + 1) % 180] >= 0.15 * hist[peak]):
+                hi += 1
+            idx = [k % 180 for k in range(lo, hi + 1)]
+            mass = hist[idx].sum()
+            hist[idx] = 0
+            if mass < cls.PEAK_MIN * total:
+                continue
+            lo, hi = lo - cls.HUE_MARGIN, hi + cls.HUE_MARGIN
+            if lo < 0:
+                ranges += [(lo + 180, 179), (0, hi)]
+            elif hi > 179:
+                ranges += [(lo, 179), (0, hi - 180)]
+            else:
+                ranges.append((lo, hi))
+        return ranges or [(0, 179)]
+
+    @classmethod
     def learn(cls, frame, box):
         """Học ngưỡng HSV từ phần giữa khung vật. Trả về ColorModel/None."""
 
@@ -612,7 +666,9 @@ class ColorModel:
         hsv = cv2.cvtColor(frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
         H, S, V = (hsv[..., i].ravel().astype(np.float32) for i in range(3))
 
-        if np.median(S) < cls.LOW_SAT:
+        colored = (S >= cls.LOW_SAT) & (V >= 40)
+
+        if colored.mean() < cls.COLOR_FRAC:
             # Vật xám/trắng/đen: Hue vô nghĩa -> chỉ dùng S, V
             h_ranges = [(0, 179)]
             s_lo = 0
@@ -621,23 +677,19 @@ class ColorModel:
             v_hi = min(255, np.percentile(V, 95) * 1.3 + 10)
             kind = "xám"
         else:
-            # Hue là góc (0..179 vòng tròn, đỏ nằm ở 2 đầu) -> xoay về giữa
-            ang = H * (2 * np.pi / 180)
-            mean_h = (np.degrees(np.arctan2(np.sin(ang).mean(),
-                                            np.cos(ang).mean())) / 2) % 180
-            shifted = (H - mean_h + 90) % 180
-            lo = np.percentile(shifted, 3) - cls.HUE_MARGIN + mean_h - 90
-            hi = np.percentile(shifted, 97) + cls.HUE_MARGIN + mean_h - 90
-            if hi - lo >= 179:
-                h_ranges = [(0, 179)]
-            else:
-                lo, hi = int(lo) % 180, int(np.ceil(hi)) % 180
-                h_ranges = ([(lo, hi)] if lo <= hi
-                            else [(lo, 179), (0, hi)])   # dải vắt qua 0
-            s_lo, s_hi = max(0, np.percentile(S, 5) * 0.6), 255
-            # Nhấc lên thường tối hơn (bóng tay gắp) -> nới mạnh ngưỡng V dưới
-            v_lo, v_hi = max(0, np.percentile(V, 5) * 0.5), 255
-            kind = "màu"
+            # Vật có màu (có thể nhiều sọc màu): chỉ học từ điểm có màu, tách
+            # thành vài cụm Hue hẹp. Không gộp thành 1 dải rộng, vì dải rộng
+            # + S từ 0 sẽ lọt cả sàn xám / khung inox -> trắng khắp ảnh.
+            h_ranges = cls._hue_peaks(H[colored])
+            Sc, Vc = S[colored], V[colored]
+            # S dưới >= LOW_SAT: loại sàn xám, inox, giấy trắng
+            s_lo = max(cls.LOW_SAT, np.percentile(Sc, 5) * 0.7)
+            s_hi = 255
+            # Nhấc lên thường tối hơn (bóng tay gắp) -> nới ngưỡng V dưới,
+            # nhưng không xuống quá 40 (tránh nền đen / băng tải lọt ngưỡng)
+            v_lo = max(40, np.percentile(Vc, 5) * 0.5)
+            v_hi = 255
+            kind = f"{len(h_ranges)} cụm màu"
 
         ranges = [
             (np.array([hl, s_lo, v_lo], np.uint8),
@@ -656,8 +708,23 @@ class ColorModel:
                                        cv2.COLOR_BGR2HSV))
         ring[y1 - ry1:y2 - ry1, x1 - rx1:x2 - rx1] = 0
         ring_px = (rx2 - rx1) * (ry2 - ry1) - bw * bh
-        model.bg_ratio = (cv2.countNonZero(ring) / ring_px) if ring_px > 0 else 1.0
-        model.desc += f" ({kind}, nền lọt {model.bg_ratio:.0%})"
+        ring_ratio = (cv2.countNonZero(ring) / ring_px) if ring_px > 0 else 1.0
+
+        # Kiểm tra thêm CẢ khung hình (thu nhỏ cho nhanh), trừ khung vật:
+        # vòng nền sát vật có thể là băng tải đen, còn sàn ở xa lại lọt ngưỡng
+        f = min(1.0, 320 / max(fw, fh))
+        small = cv2.resize(frame, None, fx=f, fy=f,
+                           interpolation=cv2.INTER_AREA)
+        fm = model.mask(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))
+        fm[int(y1 * f):int(y2 * f) + 1, int(x1 * f):int(x2 * f) + 1] = 0
+        rest = fm.size - (int(y2 * f) - int(y1 * f) + 1) * (int(x2 * f) - int(x1 * f) + 1)
+        frame_ratio = cv2.countNonZero(fm) / max(rest, 1)
+
+        # Quy về thang BG_MAX: khung hình lọt quá BG_MAX_FRAME = không tin cậy
+        model.bg_ratio = max(ring_ratio,
+                             frame_ratio * cls.BG_MAX / cls.BG_MAX_FRAME)
+        model.desc += (f" ({kind}, nền gần lọt {ring_ratio:.0%},"
+                       f" cả hình lọt {frame_ratio:.0%})")
         return model
 
     def locate(self, frame, center, size, extra, exclude, hide_skin=False):
