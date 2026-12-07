@@ -603,6 +603,101 @@ class ColorModel:
         return best[1], best[2], (wx1, wy1, m)
 
 
+class BoxSmoother:
+    """Làm mướt toạ độ khung của từng vật (theo obj_id).
+
+    1) Kalman filter mô hình vận tốc không đổi cho TÂM khung
+       (trạng thái cx, cy, vx, vy), tính theo thời gian thực giữa 2 lần
+       đo nên không phụ thuộc FPS nhận diện -> bớt rung, bám kịp khi vật
+       di chuyển đều.
+    2) EMA trên tâm sau Kalman (lọc nốt rung nhỏ) và trên RỘNG / CAO khung
+       (YOLO hay co giãn khung dù vật đứng yên).
+    Hệ số EMA tính theo thời gian: alpha = 1 - exp(-dt / tau).
+
+    Vật nhảy quá xa (khác vật / nhận lại mã) hoặc mất quá lâu -> khởi tạo
+    lại từ vị trí đo, không kéo lê vệt cũ. Các ngưỡng tính theo tỉ lệ
+    đường chéo khung hình nên không phụ thuộc độ phân giải.
+    """
+
+    ACCEL = 1.5          # nhiễu quá trình: gia tốc ~1.5 đường chéo/s²
+    MEAS = 0.005         # nhiễu đo: ~0.5% đường chéo
+    TAU_POS = 0.05       # EMA tâm (giây) - nhỏ = bám nhanh
+    TAU_SIZE = 0.15      # EMA rộng/cao (giây) - lớn = mướt hơn
+    JUMP_RATIO = 0.15    # lệch dự đoán > 15% đường chéo = khởi tạo lại
+    RESET_S = 0.7        # mất đo > 0.7s = khởi tạo lại
+    FORGET_S = 5.0       # bỏ bộ lọc của vật mất > 5s
+
+    def __init__(self):
+        self.tracks = {}   # obj_id -> dict(x, P, t, pos, size)
+
+    def reset(self):
+        self.tracks.clear()
+
+    def _init(self, oid, c, size, now, diag):
+        P = np.diag([1.0, 1.0, 25.0, 25.0]) * (self.MEAS * diag) ** 2
+        self.tracks[oid] = {
+            "x": np.array([c[0], c[1], 0.0, 0.0]), "P": P, "t": now,
+            "pos": c, "size": size,
+        }
+
+    def update(self, oid, box, now, diag):
+        """box (x1, y1, x2, y2) đo được -> box đã làm mướt (int)."""
+
+        c = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        size = (box[2] - box[0], box[3] - box[1])
+        tr = self.tracks.get(oid)
+        dt = now - tr["t"] if tr else 0.0
+
+        if tr is None or dt > self.RESET_S:
+            self._init(oid, c, size, now, diag)
+            return tuple(int(round(v)) for v in box)
+        if dt <= 0:
+            dt = 1e-3
+
+        # --- Kalman: dự đoán ---
+        F = np.array([[1, 0, dt, 0], [0, 1, 0, dt],
+                      [0, 0, 1, 0], [0, 0, 0, 1]], dtype=float)
+        q = (self.ACCEL * diag) ** 2
+        q11, q12, q22 = dt ** 4 / 4 * q, dt ** 3 / 2 * q, dt ** 2 * q
+        Q = np.array([[q11, 0, q12, 0], [0, q11, 0, q12],
+                      [q12, 0, q22, 0], [0, q12, 0, q22]])
+        x = F @ tr["x"]
+        P = F @ tr["P"] @ F.T + Q
+
+        z = np.array(c)
+        y = z - x[:2]                       # sai lệch đo - dự đoán
+        if np.hypot(*y) > self.JUMP_RATIO * diag:
+            self._init(oid, c, size, now, diag)
+            return tuple(int(round(v)) for v in box)
+
+        # --- Kalman: hiệu chỉnh (H = [I 0]) ---
+        R = np.eye(2) * (self.MEAS * diag) ** 2
+        S = P[:2, :2] + R
+        K = P[:, :2] @ np.linalg.inv(S)
+        x = x + K @ y
+        P = P - K @ P[:2, :]
+
+        # --- EMA ---
+        a_pos = 1 - np.exp(-dt / self.TAU_POS)
+        a_size = 1 - np.exp(-dt / self.TAU_SIZE)
+        # Dời vị trí EMA cũ theo vận tốc Kalman rồi mới trộn -> vật đi đều
+        # không bị trễ, chỉ lọc phần rung.
+        px, py = tr["pos"][0] + x[2] * dt, tr["pos"][1] + x[3] * dt
+        pos = (px + a_pos * (x[0] - px), py + a_pos * (x[1] - py))
+        sw, sh = tr["size"]
+        size = (sw + a_size * (size[0] - sw), sh + a_size * (size[1] - sh))
+
+        tr.update(x=x, P=P, t=now, pos=pos, size=size)
+        hw, hh = size[0] / 2, size[1] / 2
+        return (int(round(pos[0] - hw)), int(round(pos[1] - hh)),
+                int(round(pos[0] + hw)), int(round(pos[1] + hh)))
+
+    def prune(self, now):
+        for oid in [k for k, t in self.tracks.items()
+                    if now - t["t"] > self.FORGET_S]:
+            del self.tracks[oid]
+
+
 class PickTracker:
     """Xác định vật bị GẮP LÊN / THẢ XUỐNG và vật bị gắp ĐI ĐÂU.
 
@@ -657,8 +752,15 @@ class PickTracker:
         self.class_models = {}  # tên lớp -> ColorModel (dự phòng)
         self.debug = []         # (x0, y0, mask) các vùng threshold frame này
 
+        # Làm mướt toạ độ (Kalman + EMA)
+        self.smooth_enabled = True
+        self.smoother = BoxSmoother()
+        self.smoothed = {}      # obj_id -> box đã làm mướt ở frame này
+
     def reset(self):
         self.objects.clear()
+        self.smoother.reset()
+        self.smoothed = {}
         self.grippers = []
         self.models.clear()
         self.debug = []
@@ -858,6 +960,17 @@ class PickTracker:
             color_seen = self._color_locate(frame, seen, now)
         else:
             self.debug = []
+
+        # Làm mướt toạ độ trước khi xét gắp / thả và vẽ đường đi
+        if self.smooth_enabled:
+            seen = {
+                oid: (name, self.smoother.update(oid, box, now, diag))
+                for oid, (name, box) in seen.items()
+            }
+            self.smoother.prune(now)
+        else:
+            self.smoother.reset()
+        self.smoothed = {oid: box for oid, (_, box) in seen.items()}
 
         for oid, (name, box) in seen.items():
 
@@ -1090,6 +1203,9 @@ class ObjectDetector:
     def set_color_tracking(self, enabled):
         self.picks.color_enabled = enabled
 
+    def set_smoothing(self, enabled):
+        self.picks.smooth_enabled = enabled
+
     def pop_events(self):
 
         with self.lock:
@@ -1221,7 +1337,11 @@ class ObjectDetector:
             states = self.picks.update(
                 dets, (w, h), grippers=grippers, frame=frame
             )
-            dets = [d + (states.get(d[3]),) for d in dets]
+            # Khung hiển thị lấy toạ độ đã làm mướt (Kalman + EMA)
+            dets = [
+                (n, c, self.picks.smoothed.get(oid, box), oid, states.get(oid))
+                for n, c, box, oid in dets
+            ]
             dt = (time.perf_counter() - t0) * 1000   # gồm cả threshold màu
 
             with self.lock:
@@ -1893,16 +2013,26 @@ class TrainingChart(tk.Toplevel):
 
 TRAIN_SCRIPT = r"""
 import sys
+import torch
 from ultralytics import YOLO
 
 data, base, project, epochs, imgsz = sys.argv[1:6]
+
+# Có GPU (CUDA) thì train bằng GPU, batch lớn hơn cho nhanh; không thì CPU.
+if torch.cuda.is_available():
+    device, batch = 0, 16
+    print("DEVICE: GPU " + torch.cuda.get_device_name(0), flush=True)
+else:
+    device, batch = "cpu", 8
+    print("DEVICE: CPU", flush=True)
 
 model = YOLO(base)
 model.train(
     data=data,
     epochs=int(epochs),
     imgsz=int(imgsz),
-    batch=8,
+    batch=batch,
+    device=device,
     workers=0,
     project=project,
     name="custom",
@@ -1926,6 +2056,7 @@ class Trainer:
 
         self.proc = None
         self.status = "Starting..."
+        self.device = "?"
         self.done = False
         self.success = False
         self.best_path = None
@@ -1970,9 +2101,14 @@ class Trainer:
                 # text=True: '\r' của thanh tiến trình cũng tách thành dòng
                 for line in self.proc.stdout:
                     log.write(line)
+                    if line.startswith("DEVICE: "):
+                        self.device = line[8:].strip()
+                        self.status = f"Starting... ({self.device})"
+                        continue
                     m = self.EPOCH_RE.match(line)
                     if m:
-                        self.status = f"Training epoch {m.group(1)}/{m.group(2)}"
+                        self.status = (f"Training epoch {m.group(1)}/{m.group(2)}"
+                                       f" ({self.device})")
 
             code = self.proc.wait()
 
@@ -2143,6 +2279,14 @@ class CameraApp:
             variable=self.conf_var,
             command=self._on_conf_change
         ).pack(side=tk.LEFT)
+
+        self.smooth_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            det_bar,
+            text="Làm mướt toạ độ (Kalman + EMA)",
+            variable=self.smooth_var,
+            command=self._on_toggle_smooth
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
         self.roi_btn = tk.Button(
             det_bar,
@@ -2451,6 +2595,7 @@ class CameraApp:
                 self.detector = ObjectDetector(CUSTOM_MODEL)
                 self.detector.conf = self.conf_var.get()
                 self.detector.set_color_tracking(self.color_track_var.get())
+                self.detector.set_smoothing(self.smooth_var.get())
         else:
             if self.detector:
                 self.detector.clear()
@@ -2580,6 +2725,11 @@ class CameraApp:
                 ])
         except OSError as e:
             print("Không ghi được events.csv:", e)
+
+    def _on_toggle_smooth(self):
+
+        if self.detector:
+            self.detector.set_smoothing(self.smooth_var.get())
 
     def _on_toggle_color(self):
 
@@ -2870,7 +3020,7 @@ class CameraApp:
 def main():
 
     root = tk.Tk()
-    CameraApp(root, "http://192.168.0.110:8080/video")
+    CameraApp(root, "http://192.168.1.251:8080/video")
     root.mainloop()
 
 
