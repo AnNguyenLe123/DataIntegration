@@ -207,15 +207,138 @@ def skin_mask(bgr):
 
 THRESH_MIN_AREA = 0.0005   # ảnh threshold: bỏ mảng < 0.05% khung hình
 
+# ---------- Ảnh nền: thay tay + bóng bằng nền trước khi threshold ----------
 
-def threshold_view(img, models, roi_px, hide_skin=False):
+BG_FILE = os.path.join(BASE_DIR, "background.png")
+
+# Điểm ảnh là BÓNG nếu so với ảnh nền cùng chỗ: tối đi còn 35%..92% độ
+# sáng, độ bão hoà lệch <= 60, và Hue lệch <= 20 (nền xám thì bỏ qua Hue).
+SHADOW_V = (0.35, 0.92)
+SHADOW_S = 60
+SHADOW_H = 20
+SHADOW_GRAY_S = 40   # S < 40 = xám, Hue không có nghĩa
+
+
+class BackgroundModel:
+    """Ảnh nền học lúc bàn / băng tải TRỐNG (trung bình vài frame).
+    Dùng để: điểm ảnh tay (màu da) và bóng đổ được THAY BẰNG NỀN trước khi
+    threshold -> tay, bóng có ngưỡng giống hệt nền, không lọt ra trắng.
+    Lưu ra background.png để lần sau dùng lại."""
+
+    LEARN_FRAMES = 20
+
+    def __init__(self, path=BG_FILE):
+        self.path = path
+        self.bg = None
+        self._cache = {}
+        self._acc = None
+        self._n = 0
+        self._left = 0
+        try:
+            img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+            self.bg = img
+        except (OSError, ValueError):
+            pass
+
+    @property
+    def ready(self):
+        return self.bg is not None
+
+    @property
+    def learning(self):
+        return self._left > 0
+
+    def start_learning(self):
+        self._acc, self._n, self._left = None, 0, self.LEARN_FRAMES
+
+    def add(self, frame):
+        """Gom frame khi đang học. Trả về True khi vừa học xong."""
+
+        if not self.learning:
+            return False
+        f = frame.astype(np.float32)
+        if self._acc is None or self._acc.shape != f.shape:
+            self._acc, self._n = np.zeros_like(f), 0
+        self._acc += f
+        self._n += 1
+        self._left -= 1
+        if self._left:
+            return False
+        bg = np.clip(self._acc / self._n, 0, 255).astype(np.uint8)
+        self._acc = None
+        self.bg, self._cache = bg, {}   # gán 1 lần -> luồng khác đọc an toàn
+        ok, png = cv2.imencode(".png", bg)
+        if ok:
+            png.tofile(self.path)
+        return True
+
+    def clear(self):
+        self.bg, self._cache, self._left = None, {}, 0
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+    def get(self, shape):
+        """Ảnh nền cỡ (h, w) của shape, hoặc None nếu chưa học."""
+
+        bg = self.bg
+        if bg is None:
+            return None
+        h, w = shape[:2]
+        key = (id(bg), h, w)
+        out = self._cache.get(key)
+        if out is None:
+            out = (bg if bg.shape[:2] == (h, w)
+                   else cv2.resize(bg, (w, h), interpolation=cv2.INTER_AREA))
+            self._cache = {key: out}
+        return out
+
+
+def shadow_mask(img, bg):
+    """Mask (0/255) điểm ảnh là bóng đổ lên nền (so với ảnh nền bg)."""
+
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hb = cv2.cvtColor(bg, cv2.COLOR_BGR2HSV).astype(np.float32)
+    ratio = hsv[..., 2] / (hb[..., 2] + 1.0)
+    ds = np.abs(hsv[..., 1] - hb[..., 1])
+    dh = np.abs(hsv[..., 0] - hb[..., 0])
+    dh = np.minimum(dh, 180 - dh)
+    gray = (hb[..., 1] < SHADOW_GRAY_S) | (hsv[..., 1] < SHADOW_GRAY_S)
+    m = ((ratio >= SHADOW_V[0]) & (ratio <= SHADOW_V[1])
+         & (ds <= SHADOW_S) & ((dh <= SHADOW_H) | gray))
+    m = m.astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+
+def clean_image(img, bg, hide_skin, remove_shadow):
+    """Thay điểm ảnh tay (màu da) và bóng bằng ảnh nền bg -> threshold coi
+    chúng như nền. Chưa có nền: tay tô đen, không bỏ được bóng."""
+
+    repl = None
+    if hide_skin:
+        repl = skin_mask(img)
+    if remove_shadow and bg is not None:
+        sm = shadow_mask(img, bg)
+        repl = sm if repl is None else cv2.bitwise_or(repl, sm)
+    if repl is None or not repl.any():
+        return img
+    out = img.copy()
+    sel = repl > 0
+    out[sel] = bg[sel] if bg is not None else 0
+    return out
+
+
+def threshold_view(img, models, roi_px, hide_skin=False, bg=None,
+                   remove_shadow=True):
     """Ảnh nhị phân (BGR) để xem threshold: trắng = điểm lọt ngưỡng.
     models: các ColorModel đã học (dùng được) -> threshold HSV theo màu vật.
     Chưa học màu -> Otsu trên ảnh xám (tính ngưỡng chỉ trong ROI).
     roi_px: vùng xét theo toạ độ của img (hoặc None).
-    hide_skin: điểm ảnh màu da (tay) -> ép về đen. Trả về (ảnh, mô tả)."""
+    hide_skin / remove_shadow: tay, bóng -> thay bằng ảnh nền bg (cùng cỡ
+    img) trước khi threshold. Trả về (ảnh, mô tả)."""
 
     h, w = img.shape[:2]
+    img = clean_image(img, bg, hide_skin, remove_shadow)
     if roi_px is not None:
         x1, y1, x2, y2 = (int(round(v)) for v in roi_px)
         x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
@@ -246,9 +369,11 @@ def threshold_view(img, models, roi_px, hide_skin=False):
     if len(small):
         m[np.isin(lab, small)] = 0
 
-    if hide_skin:
-        m[skin_mask(img) > 0] = 0
-        desc += " | loc tay"
+    if bg is None:
+        desc += " | CHUA HOC NEN" if (hide_skin or remove_shadow) else ""
+    else:
+        desc += ((" | tay->nen" if hide_skin else "")
+                 + (" | bo bong" if remove_shadow else ""))
 
     out_mask = np.zeros_like(m)
     out_mask[y1:y2, x1:x2] = m[y1:y2, x1:x2]
@@ -727,7 +852,8 @@ class ColorModel:
                        f" cả hình lọt {frame_ratio:.0%})")
         return model
 
-    def locate(self, frame, center, size, extra, exclude, hide_skin=False):
+    def locate(self, frame, center, size, extra, exclude, hide_skin=False,
+               bg=None, remove_shadow=True):
         """Tìm vật bằng threshold trong cửa sổ quanh `center`.
         size: (rộng, cao) vật; extra: nới thêm cửa sổ (px); exclude: các khung
         của vật khác (bỏ qua). Trả về (box, center, (x0, y0, mask)) hoặc None."""
@@ -741,15 +867,19 @@ class ColorModel:
             return None
 
         crop = frame[wy1:wy2, wx1:wx2]
+        bg_crop = None if bg is None else bg[wy1:wy2, wx1:wx2]
         # Cửa sổ lớn (mất dấu lâu) -> xử lý ở 1/2 độ phân giải cho nhẹ
         f = 0.5 if crop.shape[0] * crop.shape[1] > 250_000 else 1.0
         if f != 1.0:
             crop = cv2.resize(crop, None, fx=f, fy=f,
                               interpolation=cv2.INTER_AREA)
+            if bg_crop is not None:
+                bg_crop = cv2.resize(bg_crop, (crop.shape[1], crop.shape[0]),
+                                     interpolation=cv2.INTER_AREA)
 
+        # Tay + bóng -> thay bằng nền: không bám nhầm vào tay / bóng
+        crop = clean_image(crop, bg_crop, hide_skin, remove_shadow)
         m = self.mask(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV))
-        if hide_skin:   # không bám nhầm vào tay người
-            m[skin_mask(crop) > 0] = 0
 
         for ex in exclude:   # vật khác cùng màu -> không bám nhầm
             ex1 = max(0, int((ex[0] - wx1) * f))
@@ -934,7 +1064,9 @@ class PickTracker:
 
         # Threshold màu
         self.color_enabled = True
-        self.skin_filter = True     # loại màu da (tay) khỏi threshold
+        self.skin_filter = True     # tay (màu da) -> thay bằng nền
+        self.shadow_filter = True   # bóng đổ -> thay bằng nền
+        self.bg_model = None        # BackgroundModel (dùng chung với GUI)
         self.models = {}        # obj_id -> ColorModel
         self.class_models = {}  # tên lớp -> ColorModel (dự phòng)
         self.debug = []         # (x0, y0, mask) các vùng threshold frame này
@@ -982,6 +1114,7 @@ class PickTracker:
         self.debug = []
         diag = self._diag()
         taken = [box for _, box in seen.values()]   # khung vật khác
+        bg = self.bg_model.get(frame.shape) if self.bg_model else None
 
         for oid, o in self.objects.items():
 
@@ -998,7 +1131,8 @@ class PickTracker:
             extra = min(diag * 0.5, self.SEARCH_SPEED * diag * lost_s)
 
             r = model.locate(frame, self._position(o), (bw, bh), extra, taken,
-                             hide_skin=self.skin_filter)
+                             hide_skin=self.skin_filter, bg=bg,
+                             remove_shadow=self.shadow_filter)
             if r is None:
                 continue
 
@@ -1404,6 +1538,9 @@ class ObjectDetector:
 
     def set_skin_filter(self, enabled):
         self.picks.skin_filter = enabled
+
+    def set_shadow_filter(self, enabled):
+        self.picks.shadow_filter = enabled
 
     def set_smoothing(self, enabled):
         self.picks.smooth_enabled = enabled
@@ -2785,10 +2922,28 @@ class CameraApp:
         self.skin_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             color_bar,
-            text="Lọc tay (màu da → đen)",
+            text="Tay → nền",
             variable=self.skin_var,
             command=self._on_toggle_skin
         ).pack(side=tk.LEFT, padx=(12, 0))
+
+        self.shadow_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            color_bar,
+            text="Bỏ bóng",
+            variable=self.shadow_var,
+            command=self._on_toggle_skin
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        # Ảnh nền (bàn trống) để thay tay / bóng bằng nền
+        self.bg_model = BackgroundModel()
+        self.bg_btn = tk.Button(
+            color_bar,
+            text=("Học lại nền" if self.bg_model.ready
+                  else "Học nền (bàn trống)"),
+            command=self.learn_background
+        )
+        self.bg_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         self.color_info_var = tk.StringVar(value="")
         tk.Label(
@@ -3096,6 +3251,8 @@ class CameraApp:
                 self.detector.set_color_tracking(self.color_track_var.get())
                 self.detector.set_smoothing(self.smooth_var.get())
                 self.detector.set_skin_filter(self.skin_var.get())
+                self.detector.set_shadow_filter(self.shadow_var.get())
+                self.detector.picks.bg_model = self.bg_model
         else:
             if self.detector:
                 self.detector.clear()
@@ -3139,6 +3296,12 @@ class CameraApp:
                     frame = black_out_rect(mask_outside_roi(frame, in_px),
                                            out_px)
                 self.base_display = frame
+
+                if self.bg_model.learning and self.bg_model.add(frame):
+                    self.bg_btn.config(text="Học lại nền", state=tk.NORMAL)
+                    self.color_info_var.set(
+                        "Đã học nền: tay và bóng sẽ được thay bằng nền "
+                        "khi threshold")
 
                 # Lọc theo vùng luôn áp dụng, kể cả khi không tô đen
                 if self.detect_var.get() and self.detector:
@@ -3247,7 +3410,22 @@ class CameraApp:
 
         if self.detector:
             self.detector.set_skin_filter(self.skin_var.get())
+            self.detector.set_shadow_filter(self.shadow_var.get())
         self._render()
+
+    def learn_background(self):
+
+        if self.camera is None or self.base_display is None:
+            messagebox.showinfo("Học nền", "Hãy Start camera trước.")
+            return
+        if not messagebox.askokcancel(
+            "Học nền",
+            "Dọn trống bàn / băng tải (không vật, không tay, không bóng) "
+            "rồi bấm OK.\nĐèn nên để giống lúc làm việc. Học xong trong ~1 giây."
+        ):
+            return
+        self.bg_model.start_learning()
+        self.bg_btn.config(text="Đang học nền...", state=tk.DISABLED)
 
     def toggle_threshold_view(self):
 
@@ -3410,8 +3588,11 @@ class CameraApp:
                        if self.roi_mask_var.get() else None)
             zone_disp = (None if zone_px is None
                          else tuple(v * scale for v in zone_px))
-            img, desc = threshold_view(img, models, zone_disp,
-                                       hide_skin=self.skin_var.get())
+            img, desc = threshold_view(
+                img, models, zone_disp,
+                hide_skin=self.skin_var.get(),
+                bg=self.bg_model.get(img.shape),
+                remove_shadow=self.shadow_var.get())
             cv2.putText(img, "THRESHOLD: " + desc, (8, img.shape[0] - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1,
                         cv2.LINE_AA)
