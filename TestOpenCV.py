@@ -62,6 +62,9 @@ ROI_FILE = os.path.join(BASE_DIR, "roi.json")
 #              tâm nằm trong In_Zone.
 #   Out_Zone : vùng bị tô ĐEN (bên trong nó), vật có tâm ở đây bị bỏ qua.
 IN_ZONE_FILE = os.path.join(BASE_DIR, "in_zone.json")
+# Package_Zone: vật có tâm nằm trong vùng này vẽ màu XANH DƯƠNG
+PACKAGE_ZONE_FILE = os.path.join(BASE_DIR, "package_zone.json")
+COLOR_PACKAGE = (255, 80, 0)       # xanh dương (BGR)
 OUT_ZONE_FILE = os.path.join(BASE_DIR, "out_zone_black.json")
 COLOR_IN_ZONE = (200, 200, 200)    # xám nhạt - viền In_Zone
 COLOR_OUT_ZONE = (60, 60, 200)     # đỏ sẫm - viền Out_Zone
@@ -545,34 +548,42 @@ def draw_masks(img, masks, scale):
                       COLOR_TRAIL, 1)
 
 
-def draw_detections(img, dets, roi_px, scale):
+def draw_detections(img, dets, roi_px, scale, pkg_px=None):
     """Vẽ khung lên ảnh hiển thị (đã thu nhỏ theo scale).
-    Trong ROI = xanh lá, ngoài ROI = đỏ. roi_px theo toạ độ frame gốc.
-    Trả về ({tên: [số trong ROI, số ngoài ROI]}, [mã trong], [mã ngoài])."""
+    Trong Package_Zone = xanh dương (ưu tiên), trong ROI = xanh lá,
+    ngoài ROI = đỏ. roi_px, pkg_px theo toạ độ frame gốc.
+    Trả về ({tên: [số trong ROI, số ngoài ROI]}, [mã trong], [mã ngoài],
+    [mã trong Package_Zone])."""
 
     counts = {}
-    ids_in, ids_out = [], []
+    ids_in, ids_out, ids_pkg = [], [], []
 
     for name, conf, box, obj_id, state in dets:
 
         inside = roi_px is None or box_in_roi(box, roi_px)
-        color = COLOR_IN_ROI if inside else COLOR_OUT_ROI
+        in_pkg = pkg_px is not None and box_in_roi(box, pkg_px)
+        color = (COLOR_PACKAGE if in_pkg
+                 else COLOR_IN_ROI if inside else COLOR_OUT_ROI)
 
         c = counts.setdefault(name, [0, 0])
         c[0 if inside else 1] += 1
 
         if obj_id:
             (ids_in if inside else ids_out).append(obj_id)
+            if in_pkg:
+                ids_pkg.append(obj_id)
 
         x1, y1, x2, y2 = (int(v * scale) for v in box)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
 
         label = f"{obj_id or '?'} {name} {conf:.2f}"
+        if in_pkg:
+            label += " PKG"
         if state == PickTracker.MOVING:
             label += " - DANG GAP"   # cv2 không vẽ được dấu tiếng Việt
         draw_label(img, x1, y1, label, color)
 
-    return counts, sorted(ids_in), sorted(ids_out)
+    return counts, sorted(ids_in), sorted(ids_out), sorted(ids_pkg)
 
 
 class IPPhoneCamera:
@@ -725,6 +736,10 @@ class ColorModel:
         self.area = area            # diện tích vật lúc học (pixel)
         self.bg_ratio = bg_ratio    # tỉ lệ nền lọt ngưỡng
         self.desc = desc            # mô tả ngưỡng để hiển thị
+        # Vị trí phần MÀU trong khung vật (x1, y1, x2, y2 chuẩn hoá 0..1 theo
+        # khung vật lúc học). Phần xám/kim loại của vật không lọt threshold,
+        # nên khung threshold nhỏ hơn vật -> dùng cái này để suy ra khung vật.
+        self.part = None
 
     @property
     def reliable(self):
@@ -850,7 +865,78 @@ class ColorModel:
                              frame_ratio * cls.BG_MAX / cls.BG_MAX_FRAME)
         model.desc += (f" ({kind}, nền gần lọt {ring_ratio:.0%},"
                        f" cả hình lọt {frame_ratio:.0%})")
+
+        # Ghi nhớ phần màu nằm ở đâu trong khung vật
+        r = model.refine(frame, (x1, y1, x2, y2), full=False)
+        if r is not None:
+            model.part = ((r[0] - x1) / bw, (r[1] - y1) / bh,
+                          (r[2] - x1) / bw, (r[3] - y1) / bh)
         return model
+
+    REFINE_PAD = 0.15        # threshold trong khung YOLO nới thêm 15% mỗi bên
+    REFINE_MIN = 0.15        # lọt ngưỡng >= 15% diện tích lúc học mới dùng
+    REFINE_MIN_IOU = 0.3     # khung threshold phải chồng >= 30% khung YOLO
+
+    def refine(self, frame, box, others=(), hide_skin=False, bg=None,
+               remove_shadow=True, full=True):
+        """YOLO đã thấy vật ở `box` -> threshold trong khung (nới REFINE_PAD)
+        để lấy toạ độ chính xác: khung bao các điểm lọt ngưỡng (gộp mọi mảng
+        màu của vật, kể cả vật nhiều sọc màu). others: khung vật khác.
+        full: suy ra khung CẢ vật từ khung phần màu (theo self.part).
+        Trả về (x1, y1, x2, y2) hoặc None nếu threshold không đủ tin."""
+
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = box
+        px, py = (x2 - x1) * self.REFINE_PAD, (y2 - y1) * self.REFINE_PAD
+        wx1, wy1 = int(max(0, x1 - px)), int(max(0, y1 - py))
+        wx2, wy2 = int(min(fw, x2 + px)), int(min(fh, y2 + py))
+        if wx2 - wx1 < 6 or wy2 - wy1 < 6:
+            return None
+
+        crop = frame[wy1:wy2, wx1:wx2]
+        bg_crop = None if bg is None else bg[wy1:wy2, wx1:wx2]
+        crop = clean_image(crop, bg_crop, hide_skin, remove_shadow)
+        m = self.mask(cv2.cvtColor(cv2.medianBlur(crop, 3),
+                                   cv2.COLOR_BGR2HSV))
+
+        # Phần của vật khác (ngoài khung vật này) -> bỏ
+        own = np.zeros_like(m)
+        own[int(y1 - wy1):int(y2 - wy1), int(x1 - wx1):int(x2 - wx1)] = 1
+        for ob in others:
+            ox1, oy1 = max(0, int(ob[0] - wx1)), max(0, int(ob[1] - wy1))
+            ox2, oy2 = int(ob[2] - wx1), int(ob[3] - wy1)
+            if ox2 > 0 and oy2 > 0:
+                region = m[oy1:max(oy1, oy2), ox1:max(ox1, ox2)]
+                region[own[oy1:max(oy1, oy2), ox1:max(ox1, ox2)] == 0] = 0
+
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        # Bỏ mảng nhỏ (< 2% diện tích vật) để khung không bị kéo bởi nhiễu
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+        keep = [i for i in range(1, n)
+                if stats[i, cv2.CC_STAT_AREA] >= 0.02 * self.area]
+        if not keep:
+            return None
+        sel = np.isin(lab, keep)
+        if sel.sum() < self.REFINE_MIN * self.area:
+            return None
+
+        ys, xs = np.nonzero(sel)
+        cx1, cy1 = wx1 + xs.min(), wy1 + ys.min()
+        cx2, cy2 = wx1 + xs.max() + 1, wy1 + ys.max() + 1
+        part = self.part
+        if full and part and part[2] - part[0] > 0.1 and part[3] - part[1] > 0.1:
+            # Khung phần màu -> khung cả vật
+            ow = (cx2 - cx1) / (part[2] - part[0])
+            oh = (cy2 - cy1) / (part[3] - part[1])
+            ox, oy = cx1 - part[0] * ow, cy1 - part[1] * oh
+            out = (int(round(ox)), int(round(oy)),
+                   int(round(ox + ow)), int(round(oy + oh)))
+        else:
+            out = (int(cx1), int(cy1), int(cx2), int(cy2))
+        if box_iou(out, box) < self.REFINE_MIN_IOU:
+            return None
+        return out
 
     def locate(self, frame, center, size, extra, exclude, hide_skin=False,
                bg=None, remove_shadow=True):
@@ -1067,6 +1153,7 @@ class PickTracker:
         self.skin_filter = True     # tay (màu da) -> thay bằng nền
         self.shadow_filter = True   # bóng đổ -> thay bằng nền
         self.bg_model = None        # BackgroundModel (dùng chung với GUI)
+        self.refine_enabled = True  # YOLO thấy vật -> toạ độ lấy theo threshold
         self.models = {}        # obj_id -> ColorModel
         self.class_models = {}  # tên lớp -> ColorModel (dự phòng)
         self.debug = []         # (x0, y0, mask) các vùng threshold frame này
@@ -1146,6 +1233,27 @@ class PickTracker:
             found.add(oid)
 
         return found
+
+    def _refine(self, frame, seen, skip):
+        """Thay khung YOLO bằng khung threshold (nếu đã học màu và tin
+        được). Sửa `seen` tại chỗ. Trả về tập obj_id đã thay."""
+
+        bg = self.bg_model.get(frame.shape) if self.bg_model else None
+        boxes = {oid: box for oid, (_, box) in seen.items()}
+        done = set()
+        for oid, (name, box) in list(seen.items()):
+            if oid in skip:
+                continue
+            model = self.model_for(oid, name)
+            if model is None:
+                continue
+            others = [b for o2, b in boxes.items() if o2 != oid]
+            r = model.refine(frame, box, others, hide_skin=self.skin_filter,
+                             bg=bg, remove_shadow=self.shadow_filter)
+            if r is not None:
+                seen[oid] = (name, r)
+                done.add(oid)
+        return done
 
     @staticmethod
     def _center(box):
@@ -1286,6 +1394,11 @@ class PickTracker:
         else:
             self.debug = []
 
+        # YOLO thấy vật -> dùng threshold màu để lấy toạ độ chính xác
+        refined = set()
+        if frame is not None and self.color_enabled and self.refine_enabled:
+            refined = self._refine(frame, seen, color_seen)
+
         # Làm mướt toạ độ trước khi xét gắp / thả và vẽ đường đi
         if self.smooth_enabled:
             seen = {
@@ -1302,7 +1415,8 @@ class PickTracker:
             c = self._center(box)
             o = self.objects.get(oid)
             if o is not None:
-                o["src"] = "mau" if oid in color_seen else "yolo"
+                o["src"] = ("mau" if oid in color_seen
+                            else "yolo+thr" if oid in refined else "yolo")
 
             if o is None or o["state"] == self.LEFT:
                 # Vật mới: coi như đang nằm ở đây
@@ -1541,6 +1655,9 @@ class ObjectDetector:
 
     def set_shadow_filter(self, enabled):
         self.picks.shadow_filter = enabled
+
+    def set_refine(self, enabled):
+        self.picks.refine_enabled = enabled
 
     def set_smoothing(self, enabled):
         self.picks.smooth_enabled = enabled
@@ -2827,61 +2944,6 @@ class CameraApp:
             command=self._on_toggle_smooth
         ).pack(side=tk.LEFT, padx=(12, 0))
 
-        self.roi_btn = tk.Button(
-            det_bar,
-            text="Vẽ ROI",
-            width=10,
-            command=self.begin_roi
-        )
-        self.roi_btn.pack(side=tk.LEFT, padx=(12, 4))
-
-        tk.Button(
-            det_bar,
-            text="Xoá ROI",
-            width=10,
-            command=self.clear_roi
-        ).pack(side=tk.LEFT)
-
-        # In_Zone: ngoài vùng này tô đen + chỉ nhận diện trong vùng này
-        self.in_btn = tk.Button(
-            det_bar,
-            text="Vẽ In_Zone",
-            width=10,
-            command=lambda: self.begin_roi("in")
-        )
-        self.in_btn.pack(side=tk.LEFT, padx=(12, 4))
-
-        tk.Button(
-            det_bar,
-            text="Xoá In_Zone",
-            width=10,
-            command=lambda: self.set_zone("in", None)
-        ).pack(side=tk.LEFT)
-
-        # Out_Zone: bên trong vùng này tô đen
-        self.out_btn = tk.Button(
-            det_bar,
-            text="Vẽ Out_Zone",
-            width=11,
-            command=lambda: self.begin_roi("out")
-        )
-        self.out_btn.pack(side=tk.LEFT, padx=(12, 4))
-
-        tk.Button(
-            det_bar,
-            text="Xoá Out_Zone",
-            width=11,
-            command=lambda: self.set_zone("out", None)
-        ).pack(side=tk.LEFT)
-
-        self.roi_mask_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            det_bar,
-            text="Tô đen (ngoài In_Zone, trong Out_Zone)",
-            variable=self.roi_mask_var,
-            command=self._on_toggle_roi_mask
-        ).pack(side=tk.LEFT, padx=(8, 0))
-
         self.detect_info_var = tk.StringVar(value="")
         tk.Label(
             det_bar,
@@ -2889,6 +2951,81 @@ class CameraApp:
             anchor="w",
             justify=tk.LEFT
         ).pack(side=tk.LEFT, padx=12, fill=tk.X, expand=True)
+
+        # --- Hàng 3b: các vùng ---
+        zone_bar = tk.Frame(root, padx=8)
+        zone_bar.pack(fill=tk.X, pady=(0, 4))
+
+        self.roi_btn = tk.Button(
+            zone_bar,
+            text="Vẽ ROI",
+            width=10,
+            command=self.begin_roi
+        )
+        self.roi_btn.pack(side=tk.LEFT, padx=(0, 4))
+
+        tk.Button(
+            zone_bar,
+            text="Xoá ROI",
+            width=10,
+            command=self.clear_roi
+        ).pack(side=tk.LEFT)
+
+        # In_Zone: ngoài vùng này tô đen + chỉ nhận diện trong vùng này
+        self.in_btn = tk.Button(
+            zone_bar,
+            text="Vẽ In_Zone",
+            width=10,
+            command=lambda: self.begin_roi("in")
+        )
+        self.in_btn.pack(side=tk.LEFT, padx=(12, 4))
+
+        tk.Button(
+            zone_bar,
+            text="Xoá In_Zone",
+            width=10,
+            command=lambda: self.set_zone("in", None)
+        ).pack(side=tk.LEFT)
+
+        # Out_Zone: bên trong vùng này tô đen
+        self.out_btn = tk.Button(
+            zone_bar,
+            text="Vẽ Out_Zone",
+            width=11,
+            command=lambda: self.begin_roi("out")
+        )
+        self.out_btn.pack(side=tk.LEFT, padx=(12, 4))
+
+        tk.Button(
+            zone_bar,
+            text="Xoá Out_Zone",
+            width=11,
+            command=lambda: self.set_zone("out", None)
+        ).pack(side=tk.LEFT)
+
+        # Package_Zone: vật vào vùng này vẽ màu xanh dương
+        self.pkg_btn = tk.Button(
+            zone_bar,
+            text="Vẽ Package_Zone",
+            width=15,
+            command=lambda: self.begin_roi("pkg")
+        )
+        self.pkg_btn.pack(side=tk.LEFT, padx=(12, 4))
+
+        tk.Button(
+            zone_bar,
+            text="Xoá Package_Zone",
+            width=15,
+            command=lambda: self.set_zone("pkg", None)
+        ).pack(side=tk.LEFT)
+
+        self.roi_mask_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            zone_bar,
+            text="Tô đen (ngoài In_Zone, trong Out_Zone)",
+            variable=self.roi_mask_var,
+            command=self._on_toggle_roi_mask
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         # --- Hàng 4: bám theo màu (threshold) ---
         color_bar = tk.Frame(root, padx=8, pady=(0))
@@ -2918,6 +3055,14 @@ class CameraApp:
             command=self.toggle_threshold_view
         )
         self.thresh_btn.pack(side=tk.LEFT, padx=(12, 0))
+
+        self.refine_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            color_bar,
+            text="Toạ độ theo threshold",
+            variable=self.refine_var,
+            command=self._on_toggle_skin
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
         self.skin_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
@@ -3011,7 +3156,8 @@ class CameraApp:
         self.roi = load_roi()      # (x1, y1, x2, y2) chuẩn hoá 0..1
         self.in_zone = load_roi(IN_ZONE_FILE)     # cùng định dạng ROI
         self.out_zone = load_roi(OUT_ZONE_FILE)
-        self.draw_target = "roi"   # đang vẽ "roi" / "in" / "out"
+        self.pkg_zone = load_roi(PACKAGE_ZONE_FILE)
+        self.draw_target = "roi"   # đang vẽ "roi" / "in" / "out" / "pkg"
         self.roi_drawing = False
         self.roi_drag = None       # (x0, y0, x1, y1) toạ độ trên khung hiển thị
 
@@ -3252,6 +3398,7 @@ class CameraApp:
                 self.detector.set_smoothing(self.smooth_var.get())
                 self.detector.set_skin_filter(self.skin_var.get())
                 self.detector.set_shadow_filter(self.shadow_var.get())
+                self.detector.set_refine(self.refine_var.get())
                 self.detector.picks.bg_model = self.bg_model
         else:
             if self.detector:
@@ -3411,6 +3558,7 @@ class CameraApp:
         if self.detector:
             self.detector.set_skin_filter(self.skin_var.get())
             self.detector.set_shadow_filter(self.shadow_var.get())
+            self.detector.set_refine(self.refine_var.get())
         self._render()
 
     def learn_background(self):
@@ -3611,8 +3759,9 @@ class CameraApp:
             )
 
             if dets is not None:
-                counts, ids_in, ids_out = draw_detections(
-                    img, dets, roi_px, scale
+                pkg_px = roi_to_pixels(self.pkg_zone, w, h)
+                counts, ids_in, ids_out, ids_pkg = draw_detections(
+                    img, dets, roi_px, scale, pkg_px
                 )
                 text = f"{self._format_counts(counts)}  ({ms:.0f} ms)"
                 if roi_px and (ids_in or ids_out):
@@ -3622,13 +3771,17 @@ class CameraApp:
                     )
                 elif ids_in:
                     text += f"\nID: {', '.join(ids_in)}"
+                if ids_pkg:
+                    text += f"\nPackage_Zone: {', '.join(ids_pkg)}"
                 self.detect_info_var.set(text)
             elif not self.roi_drawing:
                 self.detect_info_var.set(self.detector.status)
 
         # Viền In_Zone / Out_Zone
         for zone, color, label in ((self.in_zone, COLOR_IN_ZONE, "In_Zone"),
-                                   (self.out_zone, COLOR_OUT_ZONE, "Out_Zone")):
+                                   (self.out_zone, COLOR_OUT_ZONE, "Out_Zone"),
+                                   (self.pkg_zone, COLOR_PACKAGE,
+                                    "Package_Zone")):
             zone_px = roi_to_pixels(zone, w, h)
             if zone_px and not self.roi_drag:
                 zx1, zy1, zx2, zy2 = (int(v * scale) for v in zone_px)
@@ -3654,7 +3807,8 @@ class CameraApp:
                 img,
                 (min(x0, x1), min(y0, y1)),
                 (max(x0, x1), max(y0, y1)),
-                {"in": COLOR_IN_ZONE, "out": COLOR_OUT_ZONE}.get(
+                {"in": COLOR_IN_ZONE, "out": COLOR_OUT_ZONE,
+                 "pkg": COLOR_PACKAGE}.get(
                     self.draw_target, (0, 255, 255)),
                 2
             )
@@ -3672,7 +3826,8 @@ class CameraApp:
         """target: "roi" (vùng đếm trong/ngoài), "in" (In_Zone) hoặc
         "out" (Out_Zone)."""
 
-        name = {"in": "In_Zone", "out": "Out_Zone"}.get(target, "ROI")
+        name = {"in": "In_Zone", "out": "Out_Zone",
+                "pkg": "Package_Zone"}.get(target, "ROI")
         if self.base_display is None:
             messagebox.showinfo(name, f"Hãy Start camera trước khi vẽ {name}.")
             return
@@ -3681,7 +3836,8 @@ class CameraApp:
         self.draw_target = target
         self.roi_drawing = True
         self.video_label.config(cursor="crosshair")
-        btn = {"in": self.in_btn, "out": self.out_btn}.get(target, self.roi_btn)
+        btn = {"in": self.in_btn, "out": self.out_btn,
+               "pkg": self.pkg_btn}.get(target, self.roi_btn)
         btn.config(relief=tk.SUNKEN, bg="#ffeb3b")
         self.detect_info_var.set(
             f"Kéo chuột trên hình để vẽ {name} (Esc để huỷ)"
@@ -3692,7 +3848,7 @@ class CameraApp:
         self.roi_drawing = False
         self.roi_drag = None
         self.video_label.config(cursor="")
-        for btn in (self.roi_btn, self.in_btn, self.out_btn):
+        for btn in (self.roi_btn, self.in_btn, self.out_btn, self.pkg_btn):
             btn.config(relief=tk.RAISED, bg="SystemButtonFace")
 
     def _clamp_display(self, x, y):
@@ -3738,7 +3894,7 @@ class CameraApp:
             min(x0, x1) / pw, min(y0, y1) / ph,
             max(x0, x1) / pw, max(y0, y1) / ph,
         )
-        if self.draw_target in ("in", "out"):
+        if self.draw_target in ("in", "out", "pkg"):
             self.set_zone(self.draw_target, rect)
         else:
             self.set_roi(rect)
@@ -3757,9 +3913,16 @@ class CameraApp:
         self.set_roi(None)
 
     def set_zone(self, which, rect):
-        """which: "in" (In_Zone) / "out" (Out_Zone). rect None = xoá."""
+        """which: "in" (In_Zone) / "out" (Out_Zone) / "pkg" (Package_Zone).
+        rect None = xoá."""
 
         self._end_roi_mode()
+        if which == "pkg":
+            # Chỉ đổi màu hiển thị, không cần theo dõi lại
+            self.pkg_zone = rect
+            save_roi(rect, PACKAGE_ZONE_FILE)
+            self._render()
+            return
         if which == "in":
             self.in_zone = rect
             save_roi(rect, IN_ZONE_FILE)
