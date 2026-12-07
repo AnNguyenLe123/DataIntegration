@@ -56,6 +56,32 @@ def write_tracker_config():
 # Vùng ROI lưu lại giữa các lần mở chương trình
 ROI_FILE = os.path.join(BASE_DIR, "roi.json")
 
+# 3 vùng (đều là hình chữ nhật, lưu toạ độ chuẩn hoá 0..1):
+#   ROI      : chỉ để đếm / ghi vật TRONG hay NGOÀI ROI.
+#   In_Zone  : vùng làm việc. NGOÀI vùng này tô đen, và CHỈ nhận diện vật có
+#              tâm nằm trong In_Zone.
+#   Out_Zone : vùng bị tô ĐEN (bên trong nó), vật có tâm ở đây bị bỏ qua.
+IN_ZONE_FILE = os.path.join(BASE_DIR, "in_zone.json")
+OUT_ZONE_FILE = os.path.join(BASE_DIR, "out_zone_black.json")
+COLOR_IN_ZONE = (200, 200, 200)    # xám nhạt - viền In_Zone
+COLOR_OUT_ZONE = (60, 60, 200)     # đỏ sẫm - viền Out_Zone
+
+# Bản cũ lưu vùng làm việc (nay là In_Zone) ở out_zone.json -> đổi tên 1 lần
+_OLD_ZONE_FILE = os.path.join(BASE_DIR, "out_zone.json")
+if os.path.exists(_OLD_ZONE_FILE) and not os.path.exists(IN_ZONE_FILE):
+    try:
+        os.replace(_OLD_ZONE_FILE, IN_ZONE_FILE)
+    except OSError:
+        pass
+
+# Lọc tay người theo màu da: điểm ảnh lọt CẢ 2 ngưỡng YCrCb và HSV = da.
+# Đỏ tươi / cam đậm có Cr cao hơn hoặc S cao hơn da nên phần lớn không bị
+# lọc nhầm. Da quá tối / quá sáng, hoặc đeo găng thì không lọc được.
+SKIN_YCRCB = ((0, 135, 85), (255, 175, 135))         # (Y, Cr, Cb)
+SKIN_HSV = (((0, 25, 50), (25, 180, 255)),          # H đỏ-cam
+            ((165, 25, 50), (179, 180, 255)))       # H vắt qua 0
+SKIN_GROW_PX = 7   # nở mask da để ăn cả viền tay
+
 # Màu BGR
 COLOR_IN_ROI = (0, 200, 0)     # xanh lá
 COLOR_OUT_ROI = (0, 0, 255)    # đỏ
@@ -127,6 +153,24 @@ def box_in_roi(box, roi):
     return rx1 <= cx <= rx2 and ry1 <= cy <= ry2
 
 
+def point_in_rect(p, r):
+    return r is not None and r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]
+
+
+def black_out_rect(frame, rect_px):
+    """Bản sao frame, phần BÊN TRONG rect tô đen. None -> giữ nguyên."""
+
+    if rect_px is None:
+        return frame
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = (int(round(v)) for v in rect_px)
+    x1, y1 = max(0, min(w, x1)), max(0, min(h, y1))
+    x2, y2 = max(x1, min(w, x2)), max(y1, min(h, y2))
+    out = frame.copy()
+    out[y1:y2, x1:x2] = 0
+    return out
+
+
 def mask_outside_roi(frame, roi_px):
     """Bản sao frame, phần ngoài ROI tô đen. roi_px None -> giữ nguyên."""
 
@@ -141,11 +185,32 @@ def mask_outside_roi(frame, roi_px):
     return out
 
 
-def threshold_view(img, models, roi_px):
+def skin_mask(bgr):
+    """Mask (uint8 0/255) các điểm ảnh màu da người."""
+
+    ycc = cv2.inRange(cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb),
+                      np.array(SKIN_YCRCB[0], np.uint8),
+                      np.array(SKIN_YCRCB[1], np.uint8))
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hm = None
+    for lo, hi in SKIN_HSV:
+        r = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+        hm = r if hm is None else cv2.bitwise_or(hm, r)
+    m = cv2.bitwise_and(ycc, hm)
+    # Bỏ đốm lẻ rồi nở ra để phủ cả viền tay
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    if SKIN_GROW_PX > 0:
+        k = np.ones((SKIN_GROW_PX, SKIN_GROW_PX), np.uint8)
+        m = cv2.dilate(m, k)
+    return m
+
+
+def threshold_view(img, models, roi_px, hide_skin=False):
     """Ảnh nhị phân (BGR) để xem threshold: trắng = điểm lọt ngưỡng.
     models: các ColorModel đã học (dùng được) -> threshold HSV theo màu vật.
     Chưa học màu -> Otsu trên ảnh xám (tính ngưỡng chỉ trong ROI).
-    roi_px: ROI theo toạ độ của img (hoặc None). Trả về (ảnh, mô tả)."""
+    roi_px: vùng xét theo toạ độ của img (hoặc None).
+    hide_skin: điểm ảnh màu da (tay) -> ép về đen. Trả về (ảnh, mô tả)."""
 
     h, w = img.shape[:2]
     if roi_px is not None:
@@ -169,6 +234,10 @@ def threshold_view(img, models, roi_px):
         _, m = cv2.threshold(gray, t, 255, cv2.THRESH_BINARY)
         desc = f"Otsu {int(t)} (chua hoc mau)"
 
+    if hide_skin:
+        m[skin_mask(img) > 0] = 0
+        desc += " | loc tay"
+
     out_mask = np.zeros_like(m)
     out_mask[y1:y2, x1:x2] = m[y1:y2, x1:x2]
     return cv2.cvtColor(out_mask, cv2.COLOR_GRAY2BGR), desc
@@ -190,10 +259,10 @@ def box_iou(a, b):
 DUPLICATE_IOU = 0.3
 
 
-def load_roi():
+def load_roi(path=ROI_FILE):
 
     try:
-        with open(ROI_FILE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             roi = json.load(f)
         if isinstance(roi, list) and len(roi) == 4:
             return tuple(float(v) for v in roi)
@@ -202,14 +271,14 @@ def load_roi():
     return None
 
 
-def save_roi(roi):
+def save_roi(roi, path=ROI_FILE):
 
     if roi is None:
-        if os.path.exists(ROI_FILE):
-            os.remove(ROI_FILE)
+        if os.path.exists(path):
+            os.remove(path)
         return
 
-    with open(ROI_FILE, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(list(roi), f)
 
 
@@ -275,7 +344,7 @@ def draw_dashed_rect(img, p1, p2, color, dash=8, thickness=2):
 def draw_trips(img, trips, grippers, scale):
     """Vẽ vật bị gắp đi đâu:
     - khung nét đứt vàng cam: chỗ vật nằm trước khi bị gắp
-    - đường tím: đường đi; mũi tên: hướng đang đi
+    - mũi tên tím: hướng đang đi (không vẽ đường đi)
     - khung nét đứt tím: vị trí ước tính khi vật bị che hết (theo tay gắp)"""
 
     for g in grippers:
@@ -294,14 +363,11 @@ def draw_trips(img, trips, grippers, scale):
             draw_label(img, x1, y1, f"{t['obj_id']} cho cu", COLOR_PICKED,
                        (0, 0, 0))
 
-        # Đường đi
+        # Đường đi không vẽ nữa; chỉ dùng điểm cuối để đặt mũi tên / nhãn
         pts = np.array(
-            [(int(x * scale), int(y * scale)) for x, y in t["path"]], np.int32
+            [(int(x * scale), int(y * scale)) for x, y in t["path"][-1:]],
+            np.int32
         )
-        if len(pts) >= 2:
-            cv2.polylines(img, [pts], False, COLOR_TRAIL, 2, cv2.LINE_AA)
-        if len(pts):
-            cv2.circle(img, tuple(pts[0]), 5, COLOR_PICKED, -1)   # điểm gắp
 
         # Hướng đang đi
         if t["heading"] and len(pts):
@@ -594,7 +660,7 @@ class ColorModel:
         model.desc += f" ({kind}, nền lọt {model.bg_ratio:.0%})"
         return model
 
-    def locate(self, frame, center, size, extra, exclude):
+    def locate(self, frame, center, size, extra, exclude, hide_skin=False):
         """Tìm vật bằng threshold trong cửa sổ quanh `center`.
         size: (rộng, cao) vật; extra: nới thêm cửa sổ (px); exclude: các khung
         của vật khác (bỏ qua). Trả về (box, center, (x0, y0, mask)) hoặc None."""
@@ -615,6 +681,8 @@ class ColorModel:
                               interpolation=cv2.INTER_AREA)
 
         m = self.mask(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV))
+        if hide_skin:   # không bám nhầm vào tay người
+            m[skin_mask(crop) > 0] = 0
 
         for ex in exclude:   # vật khác cùng màu -> không bám nhầm
             ex1 = max(0, int((ex[0] - wx1) * f))
@@ -794,10 +862,12 @@ class PickTracker:
         # Vùng nhìn thấy (x1, y1, x2, y2) px: ROI khi che đen ngoài ROI,
         # None = cả khung hình. Vật mất ở sát mép vùng này = ra khỏi khung.
         self.bounds = None
+        self.exclude_zone = None   # Out_Zone (px): không bám màu vào đây
         self.grippers = []  # khung tay gắp ở frame gần nhất
 
         # Threshold màu
         self.color_enabled = True
+        self.skin_filter = True     # loại màu da (tay) khỏi threshold
         self.models = {}        # obj_id -> ColorModel
         self.class_models = {}  # tên lớp -> ColorModel (dự phòng)
         self.debug = []         # (x0, y0, mask) các vùng threshold frame này
@@ -860,11 +930,15 @@ class PickTracker:
             lost_s = now - o["last_seen"]
             extra = min(diag * 0.5, self.SEARCH_SPEED * diag * lost_s)
 
-            r = model.locate(frame, self._position(o), (bw, bh), extra, taken)
+            r = model.locate(frame, self._position(o), (bw, bh), extra, taken,
+                             hide_skin=self.skin_filter)
             if r is None:
                 continue
 
             box, c, dbg = r
+            if ((self.bounds and not point_in_rect(c, self.bounds))
+                    or point_in_rect(c, self.exclude_zone)):
+                continue   # ngoài In_Zone / trong Out_Zone -> bỏ
             self.debug.append(dbg)
             seen[oid] = (o["name"], tuple(int(v) for v in box))
             taken.append(box)
@@ -1228,7 +1302,8 @@ class ObjectDetector:
         self.masks = []     # vùng threshold màu (x0, y0, mask) để xem thử
         self.color_desc = {}  # obj_id -> (mô tả ngưỡng HSV, dùng được không)
         self.color_models = []  # ColorModel dùng được (để xem ảnh threshold)
-        self.pending_bounds = None
+        self.pending_zones = (None, None)
+        self.in_zone = self.out_zone = None
         self.events = []    # sự kiện gắp/thả chưa được GUI lấy
 
         self.lock = threading.Lock()
@@ -1238,12 +1313,13 @@ class ObjectDetector:
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
-    def submit(self, frame, bounds=None):
-        """bounds: ROI (px) khi phần ngoài ROI bị che đen, hoặc None."""
+    def submit(self, frame, in_zone=None, out_zone=None):
+        """in_zone: In_Zone (px) - chỉ giữ vật có tâm trong vùng này.
+        out_zone: Out_Zone (px) - bỏ vật có tâm trong vùng này. None = không."""
 
         with self.lock:
             self.pending_frame = frame
-            self.pending_bounds = bounds
+            self.pending_zones = (in_zone, out_zone)
         self.event.set()
 
     def get_result(self):
@@ -1258,6 +1334,9 @@ class ObjectDetector:
 
     def set_color_tracking(self, enabled):
         self.picks.color_enabled = enabled
+
+    def set_skin_filter(self, enabled):
+        self.picks.skin_filter = enabled
 
     def set_smoothing(self, enabled):
         self.picks.smooth_enabled = enabled
@@ -1345,7 +1424,10 @@ class ObjectDetector:
             with self.lock:
                 frame = self.pending_frame
                 self.pending_frame = None
-                self.picks.bounds = self.pending_bounds
+                self.in_zone, self.out_zone = self.pending_zones
+                # Vật mất ở sát mép In_Zone = ra khỏi vùng
+                self.picks.bounds = self.in_zone
+                self.picks.exclude_zone = self.out_zone
                 reset = self.reset_tracker
                 self.reset_tracker = False
 
@@ -1383,10 +1465,12 @@ class ObjectDetector:
             ):
                 name = r.names[int(c)]
                 box = tuple(map(int, xyxy))
+                c_ = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
                 if is_gripper(name):
                     grippers.append(box)   # tay gắp: không cấp mã OBJ
-                else:
-                    raw.append((name, conf, box, tid))
+                elif ((self.in_zone is None or point_in_rect(c_, self.in_zone))
+                      and not point_in_rect(c_, self.out_zone)):
+                    raw.append((name, conf, box, tid))   # chỉ vật trong In_Zone
 
             h, w = frame.shape[:2]
             self.picks.size = (w, h)
@@ -1423,6 +1507,109 @@ class ObjectDetector:
 
         self.running = False
         self.event.set()
+
+
+# ---------- Augmentation khi tạo mẫu ----------
+
+# Ảnh augment lưu cạnh ảnh gốc với hậu tố _augN (vd. xxx_aug1.jpg).
+# Khi chia train/val: chỉ ảnh gốc được chia; ảnh augment đi theo ảnh gốc
+# vào TRAIN, ảnh gốc nằm ở val thì bỏ bản augment (tránh val "nhìn thấy"
+# biến thể của chính nó -> điểm val ảo).
+AUG_RE = re.compile(r"_aug\d+$")
+
+AUG_FLIP = True          # lật ngang (tắt nếu hướng trái/phải của vật quan trọng)
+AUG_SCALE = (0.8, 1.2)   # phóng to / thu nhỏ
+AUG_SHIFT = 0.1          # dịch tối đa 10% khung hình
+AUG_ROTATE = 8           # xoay tối đa +-8 độ (khung = bao của 4 góc đã xoay)
+AUG_HUE = 4              # lệch Hue tối đa (giữ màu vật gần như cũ)
+AUG_SAT = (0.7, 1.3)
+AUG_VAL = (0.6, 1.4)     # sáng / tối
+AUG_BLUR_P = 0.3         # xác suất làm nhoè (giả lập rung, mất nét)
+AUG_NOISE_P = 0.3        # xác suất thêm nhiễu hạt
+AUG_CUTOUT_P = 0.4       # xác suất che 1 phần vật (giả lập tay gắp che)
+AUG_MIN_VISIBLE = 0.4    # khung bị cắt mép còn < 40% thì bỏ nhãn đó
+AUG_FILL = (114, 114, 114)   # màu phần trống sau khi dịch / xoay
+
+
+def augment_sample(img, labels, rng):
+    """img BGR, labels list (cls, cx, cy, bw, bh) chuẩn hoá 0..1.
+    Trả về (ảnh mới, nhãn mới) cùng định dạng."""
+
+    h, w = img.shape[:2]
+
+    # --- Hình học: lật, xoay, phóng, dịch (1 ma trận affine) ---
+    flip = AUG_FLIP and rng.random() < 0.5
+    angle = rng.uniform(-AUG_ROTATE, AUG_ROTATE)
+    scale = rng.uniform(*AUG_SCALE)
+    tx = rng.uniform(-AUG_SHIFT, AUG_SHIFT) * w
+    ty = rng.uniform(-AUG_SHIFT, AUG_SHIFT) * h
+
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, scale)
+    M[:, 2] += (tx, ty)
+    if flip:   # lật trước rồi mới affine: x -> w - x
+        M = M @ np.array([[-1, 0, w], [0, 1, 0], [0, 0, 1]], float)
+    out = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_CONSTANT,
+                         borderValue=AUG_FILL)
+
+    boxes = []
+    for c, cx, cy, bw, bh in labels:
+        x1, y1 = (cx - bw / 2) * w, (cy - bh / 2) * h
+        x2, y2 = (cx + bw / 2) * w, (cy + bh / 2) * h
+        pts = np.array([[x1, y1, 1], [x2, y1, 1], [x1, y2, 1], [x2, y2, 1]])
+        t = pts @ M.T
+        nx1, ny1 = t[:, 0].min(), t[:, 1].min()
+        nx2, ny2 = t[:, 0].max(), t[:, 1].max()
+        full = (nx2 - nx1) * (ny2 - ny1)
+        cx1, cy1 = max(0, nx1), max(0, ny1)
+        cx2, cy2 = min(w, nx2), min(h, ny2)
+        if cx2 - cx1 < 4 or cy2 - cy1 < 4:
+            continue
+        if (cx2 - cx1) * (cy2 - cy1) < AUG_MIN_VISIBLE * full:
+            continue
+        boxes.append((c, cx1, cy1, cx2, cy2))
+
+    # --- Che 1 phần vật (cutout) ---
+    for c, x1, y1, x2, y2 in boxes:
+        if rng.random() >= AUG_CUTOUT_P:
+            continue
+        bw, bh = x2 - x1, y2 - y1
+        cw, ch = bw * rng.uniform(0.2, 0.5), bh * rng.uniform(0.2, 0.5)
+        ox, oy = x1 + rng.uniform(0, bw - cw), y1 + rng.uniform(0, bh - ch)
+        color = tuple(int(v) for v in rng.integers(0, 256, 3))
+        cv2.rectangle(out, (int(ox), int(oy)), (int(ox + cw), int(oy + ch)),
+                      color, -1)
+
+    # --- Màu: Hue / Saturation / Value ---
+    hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[..., 0] = (hsv[..., 0] + rng.uniform(-AUG_HUE, AUG_HUE)) % 180
+    hsv[..., 1] *= rng.uniform(*AUG_SAT)
+    hsv[..., 2] *= rng.uniform(*AUG_VAL)
+    out = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8),
+                       cv2.COLOR_HSV2BGR)
+
+    # --- Nhoè / nhiễu ---
+    if rng.random() < AUG_BLUR_P:
+        if rng.random() < 0.5:
+            k = int(rng.choice([3, 5]))
+            out = cv2.GaussianBlur(out, (k, k), 0)
+        else:   # nhoè chuyển động theo 1 hướng ngẫu nhiên
+            k = int(rng.choice([5, 7, 9]))
+            kern = np.zeros((k, k), np.float32)
+            kern[k // 2, :] = 1.0 / k
+            R = cv2.getRotationMatrix2D((k / 2 - 0.5, k / 2 - 0.5),
+                                        rng.uniform(0, 180), 1)
+            kern = cv2.warpAffine(kern, R, (k, k))
+            out = cv2.filter2D(out, -1, kern / max(kern.sum(), 1e-6))
+    if rng.random() < AUG_NOISE_P:
+        noise = rng.normal(0, rng.uniform(3, 10), out.shape)
+        out = np.clip(out.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+
+    new_labels = [
+        (c, (x1 + x2) / 2 / w, (y1 + y2) / 2 / h, (x2 - x1) / w, (y2 - y1) / h)
+        for c, x1, y1, x2, y2 in boxes
+    ]
+    return out, new_labels
 
 
 class Dataset:
@@ -1463,42 +1650,105 @@ class Dataset:
 
         return self.classes.index(name)
 
-    def save_sample(self, frame, boxes):
+    def _write(self, stem, img, labels):
+        """Ghi ảnh + nhãn. labels: list (cls, cx, cy, bw, bh) chuẩn hoá."""
+
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise RuntimeError("Không mã hoá được ảnh")
+        jpg.tofile(os.path.join(self.images_dir, stem + ".jpg"))
+
+        lines = [f"{c} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}"
+                 for c, cx, cy, bw, bh in labels]
+        with open(os.path.join(self.labels_dir, stem + ".txt"), "w") as f:
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+
+    def _read_labels(self, stem):
+        path = os.path.join(self.labels_dir, stem + ".txt")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            rows = [r.split() for r in f if r.strip()]
+        return [(int(r[0]), *map(float, r[1:5])) for r in rows]
+
+    def save_sample(self, frame, boxes, n_aug=0):
         """boxes: list (class_name, x1, y1, x2, y2) theo pixel ảnh gốc.
-        boxes rỗng = ảnh nền (giúp model bỏ qua các vật thể khác)."""
+        boxes rỗng = ảnh nền (giúp model bỏ qua các vật thể khác).
+        n_aug: số ảnh augment sinh thêm từ mẫu này."""
 
         h, w = frame.shape[:2]
         stem = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
 
-        lines = []
+        labels = []
         for name, x1, y1, x2, y2 in boxes:
             x1, x2 = sorted((max(0, x1), min(w, x2)))
             y1, y2 = sorted((max(0, y1), min(h, y2)))
-            cx = (x1 + x2) / 2 / w
-            cy = (y1 + y2) / 2 / h
-            bw = (x2 - x1) / w
-            bh = (y2 - y1) / h
-            lines.append(
-                f"{self.class_id(name)} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}"
-            )
+            labels.append((self.class_id(name), (x1 + x2) / 2 / w,
+                           (y1 + y2) / 2 / h, (x2 - x1) / w, (y2 - y1) / h))
 
-        ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        if not ok:
-            raise RuntimeError("Không mã hoá được ảnh")
+        self._write(stem, frame, labels)
+        self._augment(stem, frame, labels, n_aug)
 
-        jpg.tofile(os.path.join(self.images_dir, stem + ".jpg"))
+    def _augment(self, stem, img, labels, n_aug):
+        rng = np.random.default_rng()
+        for k in range(1, n_aug + 1):
+            a_img, a_lab = augment_sample(img, labels, rng)
+            self._write(f"{stem}_aug{k}", a_img, a_lab)
 
-        with open(os.path.join(self.labels_dir, stem + ".txt"), "w") as f:
-            f.write("\n".join(lines) + ("\n" if lines else ""))
+    def _originals(self):
+        """Đường dẫn ảnh gốc (không phải ảnh augment), đã sắp xếp."""
+        return [
+            p for p in sorted(glob.glob(os.path.join(self.images_dir, "*.jpg")))
+            if not AUG_RE.search(os.path.splitext(os.path.basename(p))[0])
+        ]
+
+    def _aug_files(self):
+        """{stem gốc: [đường dẫn ảnh augment]}."""
+        out = {}
+        for p in sorted(glob.glob(os.path.join(self.images_dir, "*_aug*.jpg"))):
+            stem = os.path.splitext(os.path.basename(p))[0]
+            if AUG_RE.search(stem):
+                out.setdefault(AUG_RE.sub("", stem), []).append(p)
+        return out
+
+    def regenerate_augment(self, n_aug, progress=None):
+        """Xoá toàn bộ ảnh augment cũ rồi sinh lại n_aug ảnh / mẫu gốc.
+        n_aug = 0 -> chỉ xoá. progress(i, tổng) gọi sau mỗi ảnh gốc.
+        Trả về số ảnh augment đã tạo."""
+
+        for paths in self._aug_files().values():
+            for p in paths:
+                stem = os.path.splitext(os.path.basename(p))[0]
+                for f in (p, os.path.join(self.labels_dir, stem + ".txt")):
+                    if os.path.exists(f):
+                        os.remove(f)
+        if n_aug <= 0:
+            return 0
+
+        originals = self._originals()
+        made = 0
+        for i, p in enumerate(originals, 1):
+            stem = os.path.splitext(os.path.basename(p))[0]
+            img = cv2.imdecode(np.fromfile(p, np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                self._augment(stem, img, self._read_labels(stem), n_aug)
+                made += n_aug
+            if progress:
+                progress(i, len(originals))
+        return made
+
+    def aug_count(self):
+        return sum(len(v) for v in self._aug_files().values())
 
     def stats(self):
-        """(tổng số ảnh, số ảnh có vật thể, số khung theo từng lớp)."""
+        """(tổng số ảnh gốc, số ảnh gốc có vật thể, số khung theo từng lớp).
+        Không tính ảnh augment (xem aug_count)."""
 
         total = 0
         labeled = 0
         per_class = {name: 0 for name in self.classes}
 
-        for img in glob.glob(os.path.join(self.images_dir, "*.jpg")):
+        for img in self._originals():
 
             total += 1
             stem = os.path.splitext(os.path.basename(img))[0]
@@ -1524,11 +1774,13 @@ class Dataset:
         """Chia ảnh thành 2 cụm: train (70%) và val (30%), ghi ra
         train.txt / val.txt. Chia riêng ảnh có vật thể và ảnh nền để cả 2
         cụm đều có đủ 2 loại. seed cố định -> cùng dữ liệu thì cùng cách chia.
+        Ảnh augment đi theo ảnh gốc của nó vào train; ảnh gốc ở val thì
+        bản augment bị bỏ (val chỉ gồm ảnh gốc).
         Trả về (số ảnh train, số ảnh val)."""
 
         labeled, background = [], []
 
-        for img in sorted(glob.glob(os.path.join(self.images_dir, "*.jpg"))):
+        for img in self._originals():
             stem = os.path.splitext(os.path.basename(img))[0]
             label = os.path.join(self.labels_dir, stem + ".txt")
             has_obj = (
@@ -1548,6 +1800,12 @@ class Dataset:
                 n_val = min(max(n_val, 1), len(group) - 1)
             val += group[:n_val]
             train += group[n_val:]
+
+        augs = self._aug_files()
+        train += [
+            a for img in list(train)
+            for a in augs.get(os.path.splitext(os.path.basename(img))[0], [])
+        ]
 
         for name, files in (("train.txt", train), ("val.txt", val)):
             with open(os.path.join(self.root_dir, name), "w",
@@ -2277,6 +2535,21 @@ class CameraApp:
         )
         self.capture_btn.pack(side=tk.LEFT)
 
+        # Augmentation: mỗi mẫu chụp sinh thêm N ảnh biến đổi (chỉ vào train)
+        self.aug_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            train_bar, text="Augment x", variable=self.aug_var
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.aug_n_var = tk.IntVar(value=3)
+        tk.Spinbox(
+            train_bar, from_=1, to=10, width=3, textvariable=self.aug_n_var
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            train_bar,
+            text="Tạo lại augment",
+            command=self.regenerate_augment
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
         tk.Label(train_bar, text="Epochs:").pack(side=tk.LEFT, padx=(12, 4))
         self.epochs_var = tk.IntVar(value=50)
         tk.Spinbox(
@@ -2365,11 +2638,42 @@ class CameraApp:
             command=self.clear_roi
         ).pack(side=tk.LEFT)
 
-        # Ngoài ROI tô đen: cả hình hiển thị lẫn ảnh đưa vào YOLO
+        # In_Zone: ngoài vùng này tô đen + chỉ nhận diện trong vùng này
+        self.in_btn = tk.Button(
+            det_bar,
+            text="Vẽ In_Zone",
+            width=10,
+            command=lambda: self.begin_roi("in")
+        )
+        self.in_btn.pack(side=tk.LEFT, padx=(12, 4))
+
+        tk.Button(
+            det_bar,
+            text="Xoá In_Zone",
+            width=10,
+            command=lambda: self.set_zone("in", None)
+        ).pack(side=tk.LEFT)
+
+        # Out_Zone: bên trong vùng này tô đen
+        self.out_btn = tk.Button(
+            det_bar,
+            text="Vẽ Out_Zone",
+            width=11,
+            command=lambda: self.begin_roi("out")
+        )
+        self.out_btn.pack(side=tk.LEFT, padx=(12, 4))
+
+        tk.Button(
+            det_bar,
+            text="Xoá Out_Zone",
+            width=11,
+            command=lambda: self.set_zone("out", None)
+        ).pack(side=tk.LEFT)
+
         self.roi_mask_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             det_bar,
-            text="Che đen ngoài ROI",
+            text="Tô đen (ngoài In_Zone, trong Out_Zone)",
             variable=self.roi_mask_var,
             command=self._on_toggle_roi_mask
         ).pack(side=tk.LEFT, padx=(8, 0))
@@ -2410,6 +2714,14 @@ class CameraApp:
             command=self.toggle_threshold_view
         )
         self.thresh_btn.pack(side=tk.LEFT, padx=(12, 0))
+
+        self.skin_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            color_bar,
+            text="Lọc tay (màu da → đen)",
+            variable=self.skin_var,
+            command=self._on_toggle_skin
+        ).pack(side=tk.LEFT, padx=(12, 0))
 
         self.color_info_var = tk.StringVar(value="")
         tk.Label(
@@ -2475,6 +2787,9 @@ class CameraApp:
 
         # --- ROI ---
         self.roi = load_roi()      # (x1, y1, x2, y2) chuẩn hoá 0..1
+        self.in_zone = load_roi(IN_ZONE_FILE)     # cùng định dạng ROI
+        self.out_zone = load_roi(OUT_ZONE_FILE)
+        self.draw_target = "roi"   # đang vẽ "roi" / "in" / "out"
         self.roi_drawing = False
         self.roi_drag = None       # (x0, y0, x1, y1) toạ độ trên khung hiển thị
 
@@ -2552,9 +2867,43 @@ class CameraApp:
 
     def _save_sample(self, frame, boxes, current_class):
 
-        self.dataset.save_sample(frame, boxes)
+        self.dataset.save_sample(frame, boxes, self._aug_n())
         if current_class:
             self.last_class = current_class
+        self._refresh_dataset_info()
+
+    def _aug_n(self):
+        """Số ảnh augment / mẫu theo GUI (0 nếu tắt)."""
+        if not self.aug_var.get():
+            return 0
+        try:
+            return max(0, min(10, int(self.aug_n_var.get())))
+        except (tk.TclError, ValueError):
+            return 3
+
+    def regenerate_augment(self):
+
+        if self.trainer and not self.trainer.done:
+            messagebox.showinfo("Augment", "Đang train, đợi train xong.")
+            return
+        n = self._aug_n()
+        total, _, _ = self.dataset.stats()
+        msg = (f"Xoá {self.dataset.aug_count()} ảnh augment cũ và tạo lại "
+               f"{n} ảnh / mẫu cho {total} mẫu gốc?" if n else
+               f"Augment đang tắt: xoá {self.dataset.aug_count()} ảnh "
+               "augment cũ?")
+        if not messagebox.askyesno("Augment", msg):
+            return
+
+        def progress(i, total):
+            self.dataset_var.set(f"Đang augment {i}/{total}...")
+            self.root.update_idletasks()
+
+        self.root.config(cursor="watch")
+        try:
+            self.dataset.regenerate_augment(n, progress)
+        finally:
+            self.root.config(cursor="")
         self._refresh_dataset_info()
 
     def _refresh_dataset_info(self):
@@ -2562,9 +2911,11 @@ class CameraApp:
         total, labeled, per_class = self.dataset.stats()
         parts = [f"{name}: {n}" for name, n in per_class.items()]
         detail = (" | " + ", ".join(parts)) if parts else ""
+        n_aug = self.dataset.aug_count()
+        aug = f", +{n_aug} ảnh augment" if n_aug else ""
         self.dataset_var.set(
-            f"Dataset: {total} ảnh ({labeled} có vật thể, "
-            f"{total - labeled} ảnh nền){detail}"
+            f"Dataset: {total} ảnh gốc ({labeled} có vật thể, "
+            f"{total - labeled} ảnh nền{aug}){detail}"
         )
 
     # ---------- Train ----------
@@ -2677,6 +3028,7 @@ class CameraApp:
                 self.detector.conf = self.conf_var.get()
                 self.detector.set_color_tracking(self.color_track_var.get())
                 self.detector.set_smoothing(self.smooth_var.get())
+                self.detector.set_skin_filter(self.skin_var.get())
         else:
             if self.detector:
                 self.detector.clear()
@@ -2710,16 +3062,20 @@ class CameraApp:
 
                 self._choose_decode_reduce(frame)
 
-                # Che đen ngoài ROI (trừ lúc đang vẽ ROI: cần thấy cả hình)
-                bounds = None
+                h, w = frame.shape[:2]
+                in_px = roi_to_pixels(self.in_zone, w, h)
+                out_px = roi_to_pixels(self.out_zone, w, h)
+
+                # Tô đen ngoài In_Zone + trong Out_Zone (trừ lúc đang vẽ
+                # vùng: cần thấy cả hình)
                 if self.roi_mask_var.get() and not self.roi_drawing:
-                    h, w = frame.shape[:2]
-                    bounds = roi_to_pixels(self.roi, w, h)
-                    frame = mask_outside_roi(frame, bounds)
+                    frame = black_out_rect(mask_outside_roi(frame, in_px),
+                                           out_px)
                 self.base_display = frame
 
+                # Lọc theo vùng luôn áp dụng, kể cả khi không tô đen
                 if self.detect_var.get() and self.detector:
-                    self.detector.submit(frame, bounds)
+                    self.detector.submit(frame, in_px, out_px)
 
                 self._render()
                 self.proc_ms = (time.perf_counter() - t0) * 1000
@@ -2818,6 +3174,12 @@ class CameraApp:
 
         if self.detector:
             self.detector.clear()   # khung cũ (thấy ngoài ROI) không còn đúng
+        self._render()
+
+    def _on_toggle_skin(self):
+
+        if self.detector:
+            self.detector.set_skin_filter(self.skin_var.get())
         self._render()
 
     def toggle_threshold_view(self):
@@ -2977,9 +3339,12 @@ class CameraApp:
             if self.detector:
                 with self.detector.lock:
                     models = list(self.detector.color_models)
-            roi_disp = (None if roi_px is None
-                        else tuple(v * scale for v in roi_px))
-            img, desc = threshold_view(img, models, roi_disp)
+            zone_px = (roi_to_pixels(self.in_zone, w, h)
+                       if self.roi_mask_var.get() else None)
+            zone_disp = (None if zone_px is None
+                         else tuple(v * scale for v in zone_px))
+            img, desc = threshold_view(img, models, zone_disp,
+                                       hide_skin=self.skin_var.get())
             cv2.putText(img, "THRESHOLD: " + desc, (8, img.shape[0] - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1,
                         cv2.LINE_AA)
@@ -3013,6 +3378,18 @@ class CameraApp:
             elif not self.roi_drawing:
                 self.detect_info_var.set(self.detector.status)
 
+        # Viền In_Zone / Out_Zone
+        for zone, color, label in ((self.in_zone, COLOR_IN_ZONE, "In_Zone"),
+                                   (self.out_zone, COLOR_OUT_ZONE, "Out_Zone")):
+            zone_px = roi_to_pixels(zone, w, h)
+            if zone_px and not self.roi_drag:
+                zx1, zy1, zx2, zy2 = (int(v * scale) for v in zone_px)
+                draw_dashed_rect(img, (zx1, zy1), (zx2, zy2), color, 6, 1)
+                cv2.putText(
+                    img, label, (zx1 + 4, zy2 - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA
+                )
+
         # Vùng ROI
         if roi_px and not self.roi_drag:
             rx1, ry1, rx2, ry2 = (int(v * scale) for v in roi_px)
@@ -3029,7 +3406,9 @@ class CameraApp:
                 img,
                 (min(x0, x1), min(y0, y1)),
                 (max(x0, x1), max(y0, y1)),
-                (0, 255, 255), 2
+                {"in": COLOR_IN_ZONE, "out": COLOR_OUT_ZONE}.get(
+                    self.draw_target, (0, 255, 255)),
+                2
             )
 
         photo = to_photo(img)
@@ -3041,17 +3420,23 @@ class CameraApp:
 
     # ---------- ROI ----------
 
-    def begin_roi(self):
+    def begin_roi(self, target="roi"):
+        """target: "roi" (vùng đếm trong/ngoài), "in" (In_Zone) hoặc
+        "out" (Out_Zone)."""
 
+        name = {"in": "In_Zone", "out": "Out_Zone"}.get(target, "ROI")
         if self.base_display is None:
-            messagebox.showinfo("ROI", "Hãy Start camera trước khi vẽ ROI.")
+            messagebox.showinfo(name, f"Hãy Start camera trước khi vẽ {name}.")
             return
 
+        self._end_roi_mode()
+        self.draw_target = target
         self.roi_drawing = True
         self.video_label.config(cursor="crosshair")
-        self.roi_btn.config(relief=tk.SUNKEN, bg="#ffeb3b")
+        btn = {"in": self.in_btn, "out": self.out_btn}.get(target, self.roi_btn)
+        btn.config(relief=tk.SUNKEN, bg="#ffeb3b")
         self.detect_info_var.set(
-            "Kéo chuột trên hình để vẽ ROI (Esc để huỷ)"
+            f"Kéo chuột trên hình để vẽ {name} (Esc để huỷ)"
         )
 
     def _end_roi_mode(self):
@@ -3059,7 +3444,8 @@ class CameraApp:
         self.roi_drawing = False
         self.roi_drag = None
         self.video_label.config(cursor="")
-        self.roi_btn.config(relief=tk.RAISED, bg="SystemButtonFace")
+        for btn in (self.roi_btn, self.in_btn, self.out_btn):
+            btn.config(relief=tk.RAISED, bg="SystemButtonFace")
 
     def _clamp_display(self, x, y):
 
@@ -3100,10 +3486,14 @@ class CameraApp:
 
         # Đổi sang toạ độ chuẩn hoá (không phụ thuộc độ phân giải)
         pw, ph = self.photo.width(), self.photo.height()
-        self.set_roi((
+        rect = (
             min(x0, x1) / pw, min(y0, y1) / ph,
             max(x0, x1) / pw, max(y0, y1) / ph,
-        ))
+        )
+        if self.draw_target in ("in", "out"):
+            self.set_zone(self.draw_target, rect)
+        else:
+            self.set_roi(rect)
 
     def set_roi(self, roi):
 
@@ -3117,6 +3507,21 @@ class CameraApp:
 
         self._end_roi_mode()
         self.set_roi(None)
+
+    def set_zone(self, which, rect):
+        """which: "in" (In_Zone) / "out" (Out_Zone). rect None = xoá."""
+
+        self._end_roi_mode()
+        if which == "in":
+            self.in_zone = rect
+            save_roi(rect, IN_ZONE_FILE)
+        else:
+            self.out_zone = rect
+            save_roi(rect, OUT_ZONE_FILE)
+        if self.detector:
+            self.detector.clear()   # vùng nhìn thấy đổi -> theo dõi lại
+        self.detect_info_var.set("")
+        self._render()
 
     def on_close(self):
 
