@@ -576,7 +576,8 @@ def draw_detections(img, dets, roi_px, scale, pkg_px=None):
         x1, y1, x2, y2 = (int(v * scale) for v in box)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
 
-        label = f"{obj_id or '?'} {name} {conf:.2f}"
+        label = (f"{obj_id or '?'} {name} "
+                 + ("THR" if conf < 0 else f"{conf:.2f}"))
         if in_pkg:
             label += " PKG"
         if state == PickTracker.MOVING:
@@ -729,7 +730,8 @@ class ColorModel:
     MAX_PEAKS = 4       # tối đa 4 cụm màu (vật nhiều sọc màu)
     PEAK_WIDTH = 30     # 1 cụm Hue rộng tối đa 30 (thang 0..179)
     MIN_PART = 0.08     # tìm thấy >= 8% diện tích vật mới tính (vật bị che)
-    MAX_PART = 4.0      # mảng màu > 4 lần vật = nền, bỏ
+    MAX_PART = 2.0      # mảng màu > 2 lần diện tích vật = nền, bỏ
+    MAX_SIZE = 1.8      # mảng màu rộng / cao > 1.8 lần vật = nền, bỏ
 
     def __init__(self, ranges, area, bg_ratio, desc):
         self.ranges = ranges        # list (lo, hi) cho cv2.inRange
@@ -740,6 +742,7 @@ class ColorModel:
         # khung vật lúc học). Phần xám/kim loại của vật không lọt threshold,
         # nên khung threshold nhỏ hơn vật -> dùng cái này để suy ra khung vật.
         self.part = None
+        self.groups = [list(range(len(ranges)))]   # cụm màu -> chỉ số dải
 
     @property
     def reliable(self):
@@ -754,8 +757,8 @@ class ColorModel:
 
     @classmethod
     def _hue_peaks(cls, hues):
-        """Các dải Hue hẹp quanh những màu chính. Trả về list (lo, hi);
-        dải vắt qua 0 được tách làm 2."""
+        """Các dải Hue hẹp quanh những màu chính. Trả về list CỤM, mỗi cụm
+        là list (lo, hi) (dải vắt qua 0 được tách làm 2 trong cùng cụm)."""
 
         hist = np.bincount(hues.astype(int) % 180, minlength=180).astype(float)
         # Làm mịn vòng tròn (Hue 179 sát 0)
@@ -782,12 +785,12 @@ class ColorModel:
                 continue
             lo, hi = lo - cls.HUE_MARGIN, hi + cls.HUE_MARGIN
             if lo < 0:
-                ranges += [(lo + 180, 179), (0, hi)]
+                ranges.append([(lo + 180, 179), (0, hi)])
             elif hi > 179:
-                ranges += [(lo, 179), (0, hi - 180)]
+                ranges.append([(lo, 179), (0, hi - 180)])
             else:
-                ranges.append((lo, hi))
-        return ranges or [(0, 179)]
+                ranges.append([(lo, hi)])
+        return ranges or [[(0, 179)]]
 
     @classmethod
     def learn(cls, frame, box):
@@ -810,7 +813,7 @@ class ColorModel:
 
         if colored.mean() < cls.COLOR_FRAC:
             # Vật xám/trắng/đen: Hue vô nghĩa -> chỉ dùng S, V
-            h_ranges = [(0, 179)]
+            h_groups = [[(0, 179)]]
             s_lo = 0
             s_hi = min(255, np.percentile(S, 95) + 40)
             v_lo = max(0, np.percentile(V, 5) * 0.7)
@@ -820,7 +823,7 @@ class ColorModel:
             # Vật có màu (có thể nhiều sọc màu): chỉ học từ điểm có màu, tách
             # thành vài cụm Hue hẹp. Không gộp thành 1 dải rộng, vì dải rộng
             # + S từ 0 sẽ lọt cả sàn xám / khung inox -> trắng khắp ảnh.
-            h_ranges = cls._hue_peaks(H[colored])
+            h_groups = cls._hue_peaks(H[colored])
             Sc, Vc = S[colored], V[colored]
             # S dưới >= LOW_SAT: loại sàn xám, inox, giấy trắng
             s_lo = max(cls.LOW_SAT, np.percentile(Sc, 5) * 0.7)
@@ -829,8 +832,9 @@ class ColorModel:
             # nhưng không xuống quá 40 (tránh nền đen / băng tải lọt ngưỡng)
             v_lo = max(40, np.percentile(Vc, 5) * 0.5)
             v_hi = 255
-            kind = f"{len(h_ranges)} cụm màu"
+            kind = f"{len(h_groups)} cụm màu"
 
+        h_ranges = [r for g in h_groups for r in g]
         ranges = [
             (np.array([hl, s_lo, v_lo], np.uint8),
              np.array([hh, s_hi, v_hi], np.uint8))
@@ -840,6 +844,12 @@ class ColorModel:
                 + f", S {int(s_lo)}-{int(s_hi)}, V {int(v_lo)}-{int(v_hi)}")
 
         model = cls(ranges, bw * bh, 0.0, desc)
+        # Chỉ số các dải thuộc từng cụm màu
+        k = 0
+        model.groups = []
+        for g in h_groups:
+            model.groups.append(list(range(k, k + len(g))))
+            k += len(g)
 
         # Kiểm tra nền quanh vật: nền lọt ngưỡng nhiều thì threshold vô dụng
         rx1, ry1 = max(0, x1 - bw // 2), max(0, y1 - bh // 2)
@@ -872,6 +882,38 @@ class ColorModel:
             model.part = ((r[0] - x1) / bw, (r[1] - y1) / bh,
                           (r[2] - x1) / bw, (r[3] - y1) / bh)
         return model
+
+    GROUP_MIN = 0.05         # cụm màu chiếm >= 5% điểm lọt ngưỡng = có mặt
+
+    def group_masks(self, hsv):
+        """Mask riêng cho từng cụm màu."""
+        out = []
+        for idx in self.groups:
+            g = None
+            for i in idx:
+                r = cv2.inRange(hsv, *self.ranges[i])
+                g = r if g is None else cv2.bitwise_or(g, r)
+            out.append(g)
+        return out
+
+    def colors_match(self, gms, m, cx, cy, w, h):
+        """Vùng (w x h) quanh (cx, cy) có đủ các cụm màu của vật không.
+        Vật >= 2 cụm màu -> cần >= 2 cụm có mặt (nền cùng 1 màu như thanh
+        inox ánh cam sẽ không qua)."""
+        if len(self.groups) < 2:
+            return True
+        H, W = m.shape[:2]
+        x1, y1 = max(0, int(cx - w / 2)), max(0, int(cy - h / 2))
+        x2, y2 = min(W, int(cx + w / 2)), min(H, int(cy + h / 2))
+        sel = m[y1:y2, x1:x2] > 0
+        total = sel.sum()
+        if total == 0:
+            return False
+        present = sum(
+            1 for g in gms
+            if (g[y1:y2, x1:x2][sel] > 0).sum() >= self.GROUP_MIN * total
+        )
+        return present >= 2
 
     REFINE_PAD = 0.15        # threshold trong khung YOLO nới thêm 15% mỗi bên
     REFINE_MIN = 0.15        # lọt ngưỡng >= 15% diện tích lúc học mới dùng
@@ -965,7 +1007,8 @@ class ColorModel:
 
         # Tay + bóng -> thay bằng nền: không bám nhầm vào tay / bóng
         crop = clean_image(crop, bg_crop, hide_skin, remove_shadow)
-        m = self.mask(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV))
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        m = self.mask(hsv)
 
         for ex in exclude:   # vật khác cùng màu -> không bám nhầm
             ex1 = max(0, int((ex[0] - wx1) * f))
@@ -978,6 +1021,7 @@ class ColorModel:
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
         n, _, stats, cents = cv2.connectedComponentsWithStats(m)
+        gms = self.group_masks(hsv) if len(self.groups) >= 2 else None
         box_diag = (bw * bw + bh * bh) ** 0.5
         area_scale = 1 / (f * f)
         best = None
@@ -985,6 +1029,13 @@ class ColorModel:
             area = stats[i, cv2.CC_STAT_AREA] * area_scale
             if not (self.MIN_PART * self.area <= area <= self.MAX_PART * self.area):
                 continue
+            if (stats[i, cv2.CC_STAT_WIDTH] / f > self.MAX_SIZE * max(bw, bh)
+                    or stats[i, cv2.CC_STAT_HEIGHT] / f > self.MAX_SIZE * max(bw, bh)):
+                continue   # dài / to hơn vật nhiều = nền (thanh inox...)
+            if gms is not None and not self.colors_match(
+                    gms, m, cents[i][0], cents[i][1], bw * f * 1.2,
+                    bh * f * 1.2):
+                continue   # thiếu các màu khác của vật = không phải vật
             c = (cents[i][0] / f + wx1, cents[i][1] / f + wy1)
             d = ((c[0] - center[0]) ** 2 + (c[1] - center[1]) ** 2) ** 0.5
             score = area / (1 + (d / box_diag) ** 2)   # to và gần thì tốt
@@ -1133,6 +1184,7 @@ class PickTracker:
     LEARN_CONF = 0.6        # YOLO chắc >= 0.6 mới học màu
     LEARN_EVERY_S = 1.0     # học lại màu mỗi 1s (ánh sáng thay đổi)
     SEARCH_SPEED = 1.0      # cửa sổ tìm màu nở 1 đường chéo/giây khi mất dấu
+    SEARCH_MAX = 2.0        # ... nhưng nở tối đa 2 lần đường chéo vật
 
     # ON: nằm yên | MOVING: đang bị gắp, vẫn thấy | PICKED: đang bị gắp,
     # không thấy | LEFT: ra khỏi khung
@@ -1154,6 +1206,7 @@ class PickTracker:
         self.shadow_filter = True   # bóng đổ -> thay bằng nền
         self.bg_model = None        # BackgroundModel (dùng chung với GUI)
         self.refine_enabled = True  # YOLO thấy vật -> toạ độ lấy theo threshold
+        self.locked = set()         # obj_id đang bám bằng ThresholdTracker
         self.models = {}        # obj_id -> ColorModel
         self.class_models = {}  # tên lớp -> ColorModel (dự phòng)
         self.debug = []         # (x0, y0, mask) các vùng threshold frame này
@@ -1180,6 +1233,7 @@ class PickTracker:
         for name, conf, box, oid in dets:
             o = self.objects.get(oid)
             if (not oid or o is None or o["state"] != self.ON
+                    or oid in self.locked
                     or conf < self.LEARN_CONF
                     or now - o.get("learned_at", -1e9) < self.LEARN_EVERY_S):
                 continue
@@ -1208,6 +1262,8 @@ class PickTracker:
             if oid in seen or o["state"] not in (self.ON, self.MOVING,
                                                  self.PICKED):
                 continue
+            if oid in self.locked:
+                continue   # ThresholdTracker đang tìm vật này rồi
             model = self.model_for(oid, o["name"])
             if model is None:
                 continue
@@ -1215,7 +1271,11 @@ class PickTracker:
             bw = o["box"][2] - o["box"][0]
             bh = o["box"][3] - o["box"][1]
             lost_s = now - o["last_seen"]
-            extra = min(diag * 0.5, self.SEARCH_SPEED * diag * lost_s)
+            # Nở cửa sổ tìm theo thời gian mất dấu, nhưng tối đa 2 lần cỡ
+            # vật: nở quá rộng sẽ bám nhầm sang vật / nền cùng màu ở xa
+            obj_diag = (bw * bw + bh * bh) ** 0.5
+            extra = min(self.SEARCH_MAX * obj_diag,
+                        self.SEARCH_SPEED * diag * lost_s)
 
             r = model.locate(frame, self._position(o), (bw, bh), extra, taken,
                              hide_skin=self.skin_filter, bg=bg,
@@ -1242,7 +1302,7 @@ class PickTracker:
         boxes = {oid: box for oid, (_, box) in seen.items()}
         done = set()
         for oid, (name, box) in list(seen.items()):
-            if oid in skip:
+            if oid in skip or oid in self.locked:
                 continue
             model = self.model_for(oid, name)
             if model is None:
@@ -1585,6 +1645,205 @@ class PickTracker:
         return ev
 
 
+class ThresholdTracker:
+    """Bám vật bằng THRESHOLD sau khi YOLO đã nhận diện + học được màu.
+
+    - YOLO thấy vật, màu đã học (dùng được) -> "khoá" vật vào tracker này.
+    - Từ đó YOLO bỏ qua vật đó; mỗi frame camera (luồng riêng, realtime)
+      tìm vật quanh vị trí cũ (có dự đoán theo vận tốc) bằng threshold màu,
+      sau khi thay tay / bóng bằng nền.
+    - Toạ độ = TÂM DIỆN TÍCH (trọng tâm theo moments) các điểm lọt ngưỡng.
+    - Mất dấu > LOST_S giây (bị che hết, ra khỏi In_Zone...) -> bỏ khoá,
+      YOLO nhận lại vật.
+    """
+
+    LOST_S = 1.0          # mất dấu bao lâu thì trả vật về cho YOLO
+    SEARCH = 0.6          # cửa sổ tìm = khung vật nới thêm 60% mỗi bên
+    SEARCH_LOST = 1.0     # mất dấu: nở thêm 1 lần cỡ vật mỗi giây
+    KEEP_IN_BOX = 0.3     # mảng màu có >= 30% nằm trong khung dự đoán mới lấy
+    MIN_AREA = 0.15       # tổng diện tích >= 15% lúc học mới tính là thấy
+    VEL_ALPHA = 0.5       # EMA vận tốc
+
+    def __init__(self):
+        self.tracks = {}      # obj_id -> dict
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+        self.pending = None   # (frame, in_zone)
+        self.bg_model = None
+        self.hide_skin = True
+        self.remove_shadow = True
+        self.fps = 0.0
+        self._fps_n, self._fps_t = 0, time.perf_counter()
+        self.running = True
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    # ---------- API (gọi từ luồng khác) ----------
+
+    def submit(self, frame, in_zone=None):
+        with self.lock:
+            self.pending = (frame, in_zone)
+        self.event.set()
+
+    def lock_object(self, oid, name, model, box):
+        """Khoá vật vào tracker (bỏ qua nếu đã khoá)."""
+        with self.lock:
+            if oid in self.tracks:
+                return
+            c = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+            self.tracks[oid] = {
+                "name": name, "model": model, "box": tuple(box),
+                "center": c, "area": 0, "vel": (0.0, 0.0),
+                "t": time.monotonic(), "seen": time.monotonic(),
+                "found": False,
+            }
+
+    def get(self):
+        """{obj_id: (name, box, tâm diện tích (x, y), diện tích px, còn thấy)}"""
+        with self.lock:
+            return {oid: (t["name"], t["box"], t["center"], t["area"],
+                          t["found"])
+                    for oid, t in self.tracks.items()}
+
+    def locked_ids(self):
+        with self.lock:
+            return set(self.tracks)
+
+    def clear(self):
+        with self.lock:
+            self.tracks.clear()
+            self.pending = None
+
+    def stop(self):
+        self.running = False
+        self.event.set()
+
+    # ---------- Xử lý ----------
+
+    def _worker(self):
+        while self.running:
+            self.event.wait(timeout=0.5)
+            self.event.clear()
+            with self.lock:
+                job, self.pending = self.pending, None
+                tracks = dict(self.tracks)
+            if job is None or not tracks:
+                continue
+            frame, in_zone = job
+            now = time.monotonic()
+            bg = self.bg_model.get(frame.shape) if self.bg_model else None
+
+            results, boxes = {}, {oid: t["box"] for oid, t in tracks.items()}
+            for oid, t in tracks.items():
+                others = [b for o2, b in boxes.items() if o2 != oid]
+                results[oid] = self._track(frame, t, now, bg, others)
+
+            with self.lock:
+                for oid, r in results.items():
+                    t = self.tracks.get(oid)
+                    if t is None:
+                        continue
+                    if r is None:
+                        t["found"] = False
+                        if now - t["seen"] > self.LOST_S:
+                            del self.tracks[oid]
+                        continue
+                    box, c, area = r
+                    if in_zone is not None and not point_in_rect(c, in_zone):
+                        del self.tracks[oid]   # ra khỏi In_Zone
+                        continue
+                    dt = max(now - t["t"], 1e-3)
+                    vx = (c[0] - t["center"][0]) / dt
+                    vy = (c[1] - t["center"][1]) / dt
+                    a = self.VEL_ALPHA
+                    t["vel"] = (t["vel"][0] + a * (vx - t["vel"][0]),
+                                t["vel"][1] + a * (vy - t["vel"][1]))
+                    t.update(box=box, center=c, area=area, t=now, seen=now,
+                             found=True)
+
+            self._fps_n += 1
+            tp = time.perf_counter()
+            if tp - self._fps_t >= 1.0:
+                self.fps = self._fps_n / (tp - self._fps_t)
+                self._fps_n, self._fps_t = 0, tp
+
+    def _track(self, frame, t, now, bg, others):
+        """Tìm vật trong frame. Trả về (box, tâm diện tích, diện tích) / None."""
+
+        model = t["model"]
+        fh, fw = frame.shape[:2]
+        x1, y1, x2, y2 = t["box"]
+        bw, bh = max(x2 - x1, 4), max(y2 - y1, 4)
+        dt = min(now - t["t"], self.LOST_S)
+        # Dự đoán vị trí theo vận tốc
+        px = (x1 + x2) / 2 + t["vel"][0] * dt
+        py = (y1 + y2) / 2 + t["vel"][1] * dt
+        grow = self.SEARCH + self.SEARCH_LOST * max(0.0, now - t["seen"])
+        hw, hh = bw * (0.5 + grow), bh * (0.5 + grow)
+        wx1, wy1 = int(max(0, px - hw)), int(max(0, py - hh))
+        wx2, wy2 = int(min(fw, px + hw)), int(min(fh, py + hh))
+        if wx2 - wx1 < 6 or wy2 - wy1 < 6:
+            return None
+
+        crop = frame[wy1:wy2, wx1:wx2]
+        bg_crop = None if bg is None else bg[wy1:wy2, wx1:wx2]
+        crop = clean_image(crop, bg_crop, self.hide_skin, self.remove_shadow)
+        m = model.mask(cv2.cvtColor(cv2.medianBlur(crop, 3),
+                                    cv2.COLOR_BGR2HSV))
+
+        # Khung dự đoán (toạ độ trong cửa sổ), nới 25%
+        ex, ey = bw * 0.75, bh * 0.75
+        pb = (px - ex - wx1, py - ey - wy1, px + ex - wx1, py + ey - wy1)
+
+        # Phần của vật khác đang khoá (ngoài khung dự đoán) -> bỏ
+        for ob in others:
+            ox1, oy1 = max(0, int(ob[0] - wx1)), max(0, int(ob[1] - wy1))
+            ox2, oy2 = int(ob[2] - wx1), int(ob[3] - wy1)
+            if ox2 > 0 and oy2 > 0:
+                m[oy1:max(oy1, oy2), ox1:max(ox1, ox2)] = 0
+
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+        n, lab, stats, cents = cv2.connectedComponentsWithStats(m)
+        keep = []
+        bx1, by1 = max(0, int(pb[0])), max(0, int(pb[1]))
+        bx2, by2 = max(bx1, int(pb[2])), max(by1, int(pb[3]))
+        inside = lab[by1:by2, bx1:bx2]
+        in_cnt = np.bincount(inside.ravel(), minlength=n) if inside.size else np.zeros(n)
+        for i in range(1, n):
+            a = stats[i, cv2.CC_STAT_AREA]
+            if a < 0.02 * model.area:
+                continue
+            if in_cnt[i] >= self.KEEP_IN_BOX * a:
+                keep.append(i)
+        if not keep:
+            return None
+
+        sel = np.isin(lab, keep).astype(np.uint8)
+        area = int(sel.sum())
+        if area < self.MIN_AREA * model.area:
+            return None
+
+        # Tâm diện tích (trọng tâm) các điểm lọt ngưỡng
+        mo = cv2.moments(sel, binaryImage=True)
+        c = (wx1 + mo["m10"] / mo["m00"], wy1 + mo["m01"] / mo["m00"])
+
+        ys, xs = np.nonzero(sel)
+        cx1, cy1 = wx1 + xs.min(), wy1 + ys.min()
+        cx2, cy2 = wx1 + xs.max() + 1, wy1 + ys.max() + 1
+        part = model.part
+        if part and part[2] - part[0] > 0.1 and part[3] - part[1] > 0.1:
+            ow = (cx2 - cx1) / (part[2] - part[0])
+            oh = (cy2 - cy1) / (part[3] - part[1])
+            ox, oy = cx1 - part[0] * ow, cy1 - part[1] * oh
+            box = (int(round(ox)), int(round(oy)),
+                   int(round(ox + ow)), int(round(oy + oh)))
+        else:
+            box = (int(cx1), int(cy1), int(cx2), int(cy2))
+        return box, c, area
+
+
 class ObjectDetector:
     """Chạy YOLO trên luồng riêng, luôn xử lý frame mới nhất.
     Chỉ trả về danh sách khung; GUI tự vẽ lên frame mới nhất để video
@@ -1624,6 +1883,10 @@ class ObjectDetector:
         self.lock = threading.Lock()
         self.event = threading.Event()
 
+        # Bám bằng threshold sau khi detect (luồng riêng, chạy mỗi frame)
+        self.thr = ThresholdTracker()
+        self.thr_enabled = True
+
         self.running = True
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
@@ -1636,6 +1899,8 @@ class ObjectDetector:
             self.pending_frame = frame
             self.pending_zones = (in_zone, out_zone)
         self.event.set()
+        if self.thr_enabled:
+            self.thr.submit(frame, in_zone)
 
     def get_result(self):
 
@@ -1659,6 +1924,16 @@ class ObjectDetector:
     def set_refine(self, enabled):
         self.picks.refine_enabled = enabled
 
+    def set_threshold_tracking(self, enabled):
+        """Bật: vật đã detect + học màu thì bám bằng threshold, bỏ YOLO."""
+        self.thr_enabled = enabled
+        if not enabled:
+            self.thr.clear()
+
+    def set_bg_model(self, bg_model):
+        self.picks.bg_model = bg_model
+        self.thr.bg_model = bg_model
+
     def set_smoothing(self, enabled):
         self.picks.smooth_enabled = enabled
 
@@ -1678,6 +1953,7 @@ class ObjectDetector:
             self.masks = []
             # Hình bị gián đoạn -> bắt đầu theo dõi lại từ đầu
             self.reset_tracker = True
+        self.thr.clear()
 
     def _assign_ids(self, raw):
         """raw: list (name, conf, box, track_id) -> thêm obj_id.
@@ -1795,10 +2071,37 @@ class ObjectDetector:
 
             h, w = frame.shape[:2]
             self.picks.size = (w, h)
+
+            # Vật đang bám bằng threshold: bỏ qua YOLO cho vật đó (khung
+            # YOLO có tâm nằm trong khung threshold = cùng vật)
+            locked = self.thr.get() if self.thr_enabled else {}
+            if locked:
+                raw = [
+                    d for d in raw
+                    if not any(point_in_rect(((d[2][0] + d[2][2]) / 2,
+                                              (d[2][1] + d[2][3]) / 2), tb)
+                               for _, tb, _, _, _ in locked.values())
+                ]
             dets = self._assign_ids(raw)
+            # Toạ độ vật đã khoá lấy từ threshold (conf -1 = "THR")
+            dets += [(name, -1.0, tb, oid)
+                     for oid, (name, tb, _, _, found) in locked.items()
+                     if found]
+            self.picks.locked = set(locked)
             states = self.picks.update(
                 dets, (w, h), grippers=grippers, frame=frame
             )
+
+            # Vật YOLO thấy + đã học màu dùng được -> khoá sang threshold
+            if self.thr_enabled:
+                self.thr.hide_skin = self.picks.skin_filter
+                self.thr.remove_shadow = self.picks.shadow_filter
+                for name, conf, box, oid in dets:
+                    if not oid or oid in locked or conf < 0:
+                        continue
+                    model = self.picks.models.get(oid)
+                    if model is not None and model.reliable:
+                        self.thr.lock_object(oid, name, model, box)
             # Khung hiển thị lấy toạ độ đã làm mướt (Kalman + EMA)
             dets = [
                 (n, c, self.picks.smoothed.get(oid, box), oid, states.get(oid))
@@ -1828,6 +2131,7 @@ class ObjectDetector:
 
         self.running = False
         self.event.set()
+        self.thr.stop()
 
 
 # ---------- Augmentation khi tạo mẫu ----------
@@ -3059,7 +3363,7 @@ class CameraApp:
         self.refine_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             color_bar,
-            text="Toạ độ theo threshold",
+            text="Bám bằng threshold sau khi detect",
             variable=self.refine_var,
             command=self._on_toggle_skin
         ).pack(side=tk.LEFT, padx=(12, 0))
@@ -3399,7 +3703,8 @@ class CameraApp:
                 self.detector.set_skin_filter(self.skin_var.get())
                 self.detector.set_shadow_filter(self.shadow_var.get())
                 self.detector.set_refine(self.refine_var.get())
-                self.detector.picks.bg_model = self.bg_model
+                self.detector.set_threshold_tracking(self.refine_var.get())
+                self.detector.set_bg_model(self.bg_model)
         else:
             if self.detector:
                 self.detector.clear()
@@ -3559,6 +3864,7 @@ class CameraApp:
             self.detector.set_skin_filter(self.skin_var.get())
             self.detector.set_shadow_filter(self.shadow_var.get())
             self.detector.set_refine(self.refine_var.get())
+            self.detector.set_threshold_tracking(self.refine_var.get())
         self._render()
 
     def learn_background(self):
@@ -3697,6 +4003,26 @@ class CameraApp:
                 f"Hiển thị: {self.fps:.1f} FPS | Xử lý: {self.proc_ms:.0f} ms"
             )
 
+    def _draw_centroids(self, img, thr, scale):
+        """Vẽ tâm diện tích của vật đang bám bằng threshold + toạ độ.
+        Toạ độ theo pixel ảnh GỐC của camera. Trả về dòng chữ cho GUI."""
+
+        k = self.decode_reduce   # frame đang giải mã thu nhỏ 1/k
+        parts = []
+        for oid in sorted(thr):
+            name, box, (cx, cy), area, found = thr[oid]
+            X, Y = int(round(cx * k)), int(round(cy * k))
+            parts.append(f"{oid} ({X}, {Y})" + ("" if found else " mất"))
+            if not found:
+                continue
+            p = (int(cx * scale), int(cy * scale))
+            cv2.drawMarker(img, p, (0, 255, 255), cv2.MARKER_CROSS, 16, 2)
+            cv2.putText(img, f"({X},{Y})", (p[0] + 8, p[1] + 16),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1,
+                        cv2.LINE_AA)
+        return (f"Threshold {self.detector.thr.fps:.0f} FPS - tâm: "
+                + "  ".join(parts))
+
     def _format_counts(self, counts):
 
         if not counts:
@@ -3758,6 +4084,15 @@ class CameraApp:
                 "Đang gắp: " + (self._format_trips(trips, roi_px) or "-")
             )
 
+            # Vật đang bám bằng threshold: lấy toạ độ mới nhất (realtime,
+            # mỗi frame camera) thay cho kết quả của luồng nhận diện
+            thr = self.detector.thr.get() if self.detector.thr_enabled else {}
+            if dets is not None and thr:
+                dets = [
+                    (n, c, thr[oid][1] if oid in thr else b, oid, st)
+                    for n, c, b, oid, st in dets
+                ]
+
             if dets is not None:
                 pkg_px = roi_to_pixels(self.pkg_zone, w, h)
                 counts, ids_in, ids_out, ids_pkg = draw_detections(
@@ -3773,6 +4108,8 @@ class CameraApp:
                     text += f"\nID: {', '.join(ids_in)}"
                 if ids_pkg:
                     text += f"\nPackage_Zone: {', '.join(ids_pkg)}"
+                if thr:
+                    text += "\n" + self._draw_centroids(img, thr, scale)
                 self.detect_info_var.set(text)
             elif not self.roi_drawing:
                 self.detect_info_var.set(self.detector.status)
